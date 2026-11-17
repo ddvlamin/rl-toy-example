@@ -36,11 +36,9 @@ class EpisodeLogger(BaseCallback):
         if self.logfile is None or self.logfile.closed:
             self.logfile_path.parent.mkdir(parents=True, exist_ok=True)
             self.logfile = self.logfile_path.open("w", encoding="utf-8")
-            orig_cols = "\t".join(f"orig_{name}" for name in feature_names)
-            obs_cols = "\t".join(f"obs_{name}" for name in feature_names)
+            feature_cols = "\t".join(feature_names)
             self.logfile.write(
-                "episode\tstep\taction\treward\tpolicy_q\ttarget_q\t"
-                f"{orig_cols}\t{obs_cols}\n"
+                f"episode\tstep\taction\treward\tpolicy_q\ttarget_q\t{feature_cols}\n"
             )
 
     def _on_step(self) -> bool:
@@ -62,10 +60,6 @@ class EpisodeLogger(BaseCallback):
                     "Missing terminal_observation in terminal step info."
                 )
             observation: np.ndarray = terminal_obs
-            if hasattr(self.training_env, "unnormalize_obs"):
-                original_observation = self.training_env.unnormalize_obs(terminal_obs)
-            else:
-                original_observation = terminal_obs
             step = int(
                 info.get(
                     "step",
@@ -75,17 +69,15 @@ class EpisodeLogger(BaseCallback):
             episode = (self.num_timesteps - 1) // self.episode_length
         else:
             observation = self.locals["new_obs"][0]
-            original_observation = self.training_env.env_method("get_original_obs")[0]
             step = int(self.training_env.get_attr("current_step")[0])
             episode = self.num_timesteps // self.episode_length
 
         policy_q, target_q = self._compute_q_values(action)
 
-        orig_str = "\t".join(f"{float(x):.6f}" for x in original_observation)
         obs_str = "\t".join(f"{float(x):.6f}" for x in observation)
         self.logfile.write(
             f"{episode}\t{step}\t{action}\t{reward}\t"
-            f"{policy_q:.6f}\t{target_q:.6f}\t{orig_str}\t{obs_str}\n"
+            f"{policy_q:.6f}\t{target_q:.6f}\t{obs_str}\n"
         )
         return True
 

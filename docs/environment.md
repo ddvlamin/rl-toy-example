@@ -318,8 +318,7 @@ info = {
    - `reward`: Immediate scalar step reward.
    - `policy_q`: Value/Q-estimate from the policy network.
    - `target_q`: Value/Q-estimate from the target network (if DQN).
-   - `orig_*`: Raw unnormalized observation features.
-   - `obs_*`: Normalized observation features passed to the network.
+   - `<feature_name>`: Stationary observation features (`norm_log_ret_lag_9` through `holding_steps_norm`).
 
 ---
 

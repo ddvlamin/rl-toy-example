@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 from sb3_contrib import MaskablePPO
 from sb3_contrib.common.maskable.utils import get_action_masks
-from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
+from stable_baselines3.common.vec_env import DummyVecEnv
 
 from trader.environment import Actions, CryptoTraderEnv
 from trader.signals import subsample_data
@@ -35,10 +35,7 @@ def main() -> None:
         zscore_window=60,
     )
 
-    eval_vec_env = DummyVecEnv([lambda: base_env])
-    eval_env = VecNormalize.load("vec_normalize_stats.pkl", eval_vec_env)
-    eval_env.training = False
-    eval_env.norm_reward = False
+    eval_env = DummyVecEnv([lambda: base_env])
 
     model = MaskablePPO.load("maskable_ppo_crypto_trader", env=eval_env)
 
@@ -51,7 +48,7 @@ def main() -> None:
         action_enum = Actions(int(action[0]))
         step_obs, _, dones, infos = eval_env.step(action)
         if not isinstance(step_obs, np.ndarray):
-            raise TypeError("Expected Box ndarray observation from VecNormalize.")
+            raise TypeError("Expected Box ndarray observation from DummyVecEnv.")
         obs = step_obs
         done = bool(dones[0])
         terminal_info = infos[0]
@@ -59,7 +56,7 @@ def main() -> None:
         obs_dict = dict(
             zip(base_env.feature_names, (float(val) for val in obs_vec), strict=True)
         )
-        logger.info("Action: %s | Normalized Obs: %s", action_enum.name, obs_dict)
+        logger.info("Action: %s | Obs: %s", action_enum.name, obs_dict)
 
     logger.info(
         "Evaluation finished | Step: %s | Balance: %.2f | Holdings: %.6f | "

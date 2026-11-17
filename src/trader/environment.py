@@ -352,14 +352,6 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
         current_price = float(self.crypto_prices[self.current_step])
         return self.balance + self.crypto_holdings * current_price
 
-    def get_original_obs(self) -> np.ndarray:
-        """Return the unnormalized observation vector for logging callbacks.
-
-        Returns:
-            Unnormalized ``float32`` observation vector at ``current_step``.
-        """
-        return self._get_observation()
-
     def render(self) -> None:
         """Log human-readable portfolio state at the current step."""
         current_price = float(self.crypto_prices[self.current_step])

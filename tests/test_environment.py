@@ -13,7 +13,7 @@ from sb3_contrib import MaskablePPO
 from sb3_contrib.common.maskable.utils import get_action_masks
 from stable_baselines3.common.callbacks import CallbackList
 from stable_baselines3.common.monitor import Monitor
-from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
+from stable_baselines3.common.vec_env import DummyVecEnv
 
 from trader.callbacks import (
     EpisodeLogger,
@@ -294,7 +294,7 @@ def test_invalid_env_configuration_raises_value_error() -> None:
 def test_maskable_ppo_and_callbacks_integration(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Verify MaskablePPO + VecNormalize + EpisodeLogger + EpisodeSummaryCallback."""
+    """Verify MaskablePPO + DummyVecEnv + EpisodeLogger + EpisodeSummaryCallback."""
     prices = np.linspace(100.0, 180.0, 100)
     base_env = CryptoTraderEnv(
         initial_balance=1000.0,
@@ -305,7 +305,6 @@ def test_maskable_ppo_and_callbacks_integration(
         base_env, str(tmp_path), info_keywords=("is_success",)
     )
     vec_env = DummyVecEnv([lambda: monitored])
-    norm_env = VecNormalize(vec_env, norm_obs=True, norm_reward=False)
 
     log_file = tmp_path / "episode_steps_log.tsv"
     ep_logger = EpisodeLogger(logfile=log_file)
@@ -316,7 +315,7 @@ def test_maskable_ppo_and_callbacks_integration(
 
     model = MaskablePPO(
         "MlpPolicy",
-        norm_env,
+        vec_env,
         policy_kwargs={"net_arch": [32, 32]},
         n_steps=64,
         batch_size=32,
@@ -334,21 +333,21 @@ def test_maskable_ppo_and_callbacks_integration(
 
     logged_df = pd.read_csv(log_file, sep="\t")
     assert len(logged_df) == total_steps
-    assert len(logged_df.columns) == 6 + 2 * len(base_env.feature_names)
+    assert len(logged_df.columns) == 6 + len(base_env.feature_names)
+    assert list(logged_df.columns[6:]) == base_env.feature_names
     assert np.all(np.isfinite(logged_df.select_dtypes(include=[np.number]).to_numpy()))
 
     summary_msgs = [r.message for r in caplog.records if "Episode End" in r.message]
     assert len(summary_msgs) == 2
 
     # Verify deterministic rollout with action_masks never selects illegal actions
-    norm_env.training = False
-    obs = norm_env.reset()
+    obs = vec_env.reset()
     done = False
     while not done:
-        masks = get_action_masks(norm_env)
+        masks = get_action_masks(vec_env)
         action, _ = model.predict(obs, deterministic=True, action_masks=masks)
         assert bool(masks[0, int(action[0])]) is True
-        step_obs, _, dones, _ = norm_env.step(action)
+        step_obs, _, dones, _ = vec_env.step(action)
         assert isinstance(step_obs, np.ndarray)
         obs = step_obs
         done = bool(dones[0])

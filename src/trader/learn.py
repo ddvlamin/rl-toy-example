@@ -11,7 +11,7 @@ from sb3_contrib import MaskablePPO
 from stable_baselines3.common.callbacks import CallbackList
 from stable_baselines3.common.logger import configure
 from stable_baselines3.common.monitor import Monitor
-from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
+from stable_baselines3.common.vec_env import DummyVecEnv
 
 from trader.callbacks import EpisodeLogger, EpisodeSummaryCallback
 from trader.environment import CryptoTraderEnv
@@ -49,8 +49,7 @@ def main() -> None:
     monitored_env: Monitor[np.ndarray, int] = Monitor(
         base_env, str(log_dir), info_keywords=("is_success",)
     )
-    vec_env = DummyVecEnv([lambda: monitored_env])
-    env = VecNormalize(vec_env, norm_obs=True, norm_reward=False)
+    env = DummyVecEnv([lambda: monitored_env])
 
     policy_kwargs = {"net_arch": [64, 64]}
     model = MaskablePPO(
@@ -87,7 +86,6 @@ def main() -> None:
     )
 
     model.save("maskable_ppo_crypto_trader")
-    env.save("vec_normalize_stats.pkl")
     logger.info("Training complete. Model saved as 'maskable_ppo_crypto_trader'.")
 
 
