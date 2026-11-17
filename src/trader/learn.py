@@ -28,10 +28,20 @@ def main() -> None:
     sb3_logger = configure(str(log_dir), ["stdout", "csv"])
 
     logger.info("Initializing dynamic GBM regime trading environment.")
+    gbm_kwargs = {
+        "regime_lengths": (100, 80, 90, 85),
+        "regime_drifts": (0.0012, -0.0004, 0.0013, 0.0002),
+        "volatility": 0.0065,
+        "ou_theta": 0.15,
+        "ou_sigma": 0.0040,
+        "initial_price": 100.0,
+    }
     base_env = CryptoTraderEnv(
         initial_balance=1000.0,
         log_ret_window=10,
         zscore_window=60,
+        buy_above_last_sell_penalty=0.01,
+        gbm_kwargs=gbm_kwargs,
     )
     episode_length = base_env.episode_length
 
@@ -40,23 +50,23 @@ def main() -> None:
     )
     env = DummyVecEnv([lambda: monitored_env])
 
-    policy_kwargs = {"net_arch": [64, 64]}
+    policy_kwargs = {"net_arch": {"pi": [128, 64], "vf": [128, 64]}}
     model = MaskablePPO(
         "MlpPolicy",
         env,
         policy_kwargs=policy_kwargs,
         verbose=1,
-        learning_rate=3e-4,
-        n_steps=1024,
-        batch_size=64,
-        n_epochs=10,
-        gamma=0.99,
-        gae_lambda=0.95,
-        ent_coef=0.01,
+        learning_rate=1e-4,
+        n_steps=2048,
+        batch_size=128,
+        n_epochs=5,
+        gamma=0.98,
+        gae_lambda=0.90,
+        ent_coef=0.03,
     )
     model.set_logger(sb3_logger)
 
-    num_episodes_to_train = 500
+    num_episodes_to_train = 5000
     total_timesteps_estimate = num_episodes_to_train * episode_length
 
     episode_log_callback = EpisodeSummaryCallback(verbose=1)

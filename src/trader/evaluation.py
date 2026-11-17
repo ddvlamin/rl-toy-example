@@ -20,10 +20,19 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO)
 
     logger.info("Initializing dynamic GBM regime evaluation environment.")
+    gbm_kwargs = {
+        "regime_lengths": (100, 80, 90, 85),
+        "regime_drifts": (0.0012, -0.0004, 0.0013, 0.0002),
+        "volatility": 0.0065,
+        "ou_theta": 0.15,
+        "ou_sigma": 0.0040,
+        "initial_price": 100.0,
+    }
     base_env = CryptoTraderEnv(
         initial_balance=1000.0,
         log_ret_window=10,
         zscore_window=60,
+        gbm_kwargs=gbm_kwargs,
     )
 
     eval_env = DummyVecEnv([lambda: base_env])
