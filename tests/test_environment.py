@@ -21,6 +21,7 @@ from trader.callbacks import (
     StopTrainingOnEpisodeCount,
 )
 from trader.environment import Actions, CryptoTraderEnv
+from trader.random_walk import generate_gbm_regimes
 from trader.signals import build_stationary_features
 
 
@@ -264,8 +265,8 @@ def test_terminal_open_position_evaluates_r_exit_and_guards_post_done() -> None:
 
 def test_invalid_env_configuration_raises_value_error() -> None:
     """Verify constructor validates prices, fees, durations, and reward penalties."""
-    with pytest.raises(ValueError, match="crypto_prices"):
-        CryptoTraderEnv(crypto_prices=None)
+    with pytest.raises(ValueError, match="non-empty"):
+        CryptoTraderEnv(crypto_prices=[])
 
     with pytest.raises(ValueError, match="exceed warmup"):
         CryptoTraderEnv(crypto_prices=np.linspace(100.0, 110.0, 61))
@@ -351,3 +352,97 @@ def test_maskable_ppo_and_callbacks_integration(
         assert isinstance(step_obs, np.ndarray)
         obs = step_obs
         done = bool(dones[0])
+
+
+def test_generate_gbm_regimes_properties_and_validation() -> None:
+    """Verify GBM regime generator output, trend directions, seeding, and errors."""
+    df = generate_gbm_regimes(
+        regime_lengths=(80, 50, 70),
+        regime_drifts=(0.004, 0.0, -0.004),
+        volatility=0.015,
+        ou_theta=0.15,
+        ou_sigma=0.02,
+        initial_price=125.0,
+        seed=7,
+    )
+    assert list(df.columns) == ["timestamp", "close_eur"]
+    assert len(df) == 200
+    prices = df["close_eur"].to_numpy()
+    assert prices[0] == pytest.approx(125.0)
+    assert np.all(np.isfinite(prices))
+    assert np.all(prices > 0.0)
+
+    df_same = generate_gbm_regimes(
+        regime_lengths=(80, 50, 70),
+        regime_drifts=(0.004, 0.0, -0.004),
+        volatility=0.015,
+        ou_theta=0.15,
+        ou_sigma=0.02,
+        initial_price=125.0,
+        seed=7,
+    )
+    np.testing.assert_allclose(prices, df_same["close_eur"].to_numpy())
+
+    # Deterministic drift verification with zero volatility and zero OU swings
+    up = generate_gbm_regimes(
+        regime_lengths=(20,),
+        regime_drifts=(0.005,),
+        volatility=0.0,
+        ou_theta=0.0,
+        ou_sigma=0.0,
+        initial_price=100.0,
+    )["close_eur"].to_numpy()
+    assert np.all(np.diff(up) > 0.0)
+
+    flat = generate_gbm_regimes(
+        regime_lengths=(20,),
+        regime_drifts=(0.0,),
+        volatility=0.0,
+        ou_theta=0.0,
+        ou_sigma=0.0,
+        initial_price=100.0,
+    )["close_eur"].to_numpy()
+    np.testing.assert_allclose(flat, np.full(20, 100.0))
+
+    down = generate_gbm_regimes(
+        regime_lengths=(20,),
+        regime_drifts=(-0.005,),
+        volatility=0.0,
+        ou_theta=0.0,
+        ou_sigma=0.0,
+        initial_price=100.0,
+    )["close_eur"].to_numpy()
+    assert np.all(np.diff(down) < 0.0)
+
+    with pytest.raises(ValueError, match="same length"):
+        generate_gbm_regimes(regime_lengths=(10, 20), regime_drifts=(0.0,))
+    with pytest.raises(ValueError, match="volatility"):
+        generate_gbm_regimes(volatility=-0.1)
+    with pytest.raises(ValueError, match="ou_theta"):
+        generate_gbm_regimes(ou_theta=1.5)
+    with pytest.raises(ValueError, match="initial_price"):
+        generate_gbm_regimes(initial_price=0.0)
+
+
+def test_env_reset_generates_new_gbm_series_each_time() -> None:
+    """Verify CryptoTraderEnv regenerates a new GBM series upon reset()."""
+    env = CryptoTraderEnv(
+        initial_balance=1000.0,
+        log_ret_window=10,
+        zscore_window=60,
+    )
+    check_env(env, skip_render_check=True)
+
+    obs1, _ = env.reset(seed=101)
+    prices1 = env.crypto_prices.copy()
+
+    obs2, _ = env.reset()
+    prices2 = env.crypto_prices.copy()
+
+    assert prices1.shape == prices2.shape
+    assert not np.allclose(prices1, prices2)
+    assert not np.allclose(obs1, obs2)
+
+    obs3, _ = env.reset(seed=101)
+    np.testing.assert_allclose(prices1, env.crypto_prices)
+    np.testing.assert_allclose(obs1, obs3)

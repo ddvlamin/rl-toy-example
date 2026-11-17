@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -12,8 +11,6 @@ from sb3_contrib.common.maskable.utils import get_action_masks
 from stable_baselines3.common.vec_env import DummyVecEnv
 
 from trader.environment import Actions, CryptoTraderEnv
-from trader.signals import subsample_data
-from trader.sinusoid import generate_trending_sinusoid
 
 logger = logging.getLogger(__name__)
 
@@ -21,16 +18,10 @@ logger = logging.getLogger(__name__)
 def main() -> None:
     """Evaluate a saved MaskablePPO policy over one full episode."""
     logging.basicConfig(level=logging.INFO)
-    data_path = Path("data/")
-    crypto_file = data_path / "FORMEUR_1m_1095days.tsv"
 
-    logger.info("Generating evaluation price data (reference path: %s)", crypto_file)
-    crypto_prices_df_1min = generate_trending_sinusoid(num_days=355)
-    crypto_prices_df = subsample_data(crypto_prices_df_1min, freq="D")
-
+    logger.info("Initializing dynamic GBM regime evaluation environment.")
     base_env = CryptoTraderEnv(
         initial_balance=1000.0,
-        crypto_prices=crypto_prices_df["close_eur"].to_numpy(),
         log_ret_window=10,
         zscore_window=60,
     )

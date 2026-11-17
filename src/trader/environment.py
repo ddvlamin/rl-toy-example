@@ -6,11 +6,12 @@ import logging
 import math
 from collections.abc import Sequence
 from enum import IntEnum
-from typing import Any
+from typing import Any, ClassVar
 
 import gymnasium as gym
 import numpy as np
 
+from trader.random_walk import generate_gbm_regimes
 from trader.signals import compute_stationary_price_features
 
 logger = logging.getLogger(__name__)
@@ -42,7 +43,7 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
     ``holding_steps_norm``).
     """
 
-    metadata: dict[str, Any] = {"render_modes": ["human"]}
+    metadata: ClassVar[dict[str, Any]] = {"render_modes": ["human"]}
 
     def __init__(
         self,
@@ -57,12 +58,15 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
         below_target_penalty: float = 0.0,
         holding_penalty: float = 0.0001,
         buy_above_last_sell_penalty: float = 0.01,
+        gbm_kwargs: dict[str, Any] | None = None,
     ) -> None:
         """Initialize the trading environment and precompute price signal features.
 
         Args:
             initial_balance: Starting fiat balance (must be strictly positive).
-            crypto_prices: 1D sequence of strictly positive asset prices.
+            crypto_prices: 1D sequence of strictly positive asset prices. When
+                ``None``, ``generate_gbm_regimes`` generates a new stochastic
+                price series on initialization and on every ``reset()``.
             transaction_fee_percent: Proportional fee per trade in ``[0, 1)``.
             log_ret_window: Lookback horizon ``k`` for rolling normalized log returns.
             zscore_window: Trailing estimation window ``W`` (``W >= k``) for
@@ -77,11 +81,11 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
                 open position (``position == 1``).
             buy_above_last_sell_penalty: Non-negative shaping penalty subtracted
                 when buying at ``P_t > P_last_sell``.
+            gbm_kwargs: Optional keyword arguments forwarded to
+                ``generate_gbm_regimes`` when ``crypto_prices`` is ``None``.
         """
         super().__init__()
 
-        if crypto_prices is None:
-            raise ValueError("crypto_prices must not be None.")
         self._validate_config(
             initial_balance=initial_balance,
             transaction_fee_percent=transaction_fee_percent,
@@ -92,22 +96,7 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
             buy_above_last_sell_penalty=buy_above_last_sell_penalty,
         )
 
-        raw_features, price_feature_names, start_step = (
-            compute_stationary_price_features(
-                crypto_prices,
-                log_ret_window=log_ret_window,
-                zscore_window=zscore_window,
-            )
-        )
-        prices_arr = np.asarray(crypto_prices, dtype=np.float64)
-        if prices_arr.shape[0] <= start_step + 1:
-            raise ValueError(
-                f"crypto_prices length ({prices_arr.shape[0]}) must exceed warmup "
-                f"plus one step ({start_step + 1})."
-            )
-
         self.initial_balance: float = float(initial_balance)
-        self.crypto_prices: np.ndarray = prices_arr
         self.transaction_fee_percent: float = float(transaction_fee_percent)
         self.log_ret_window: int = log_ret_window
         self.zscore_window: int = zscore_window
@@ -115,19 +104,26 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
         self.below_target_penalty: float = float(below_target_penalty)
         self.holding_penalty: float = float(holding_penalty)
         self.buy_above_last_sell_penalty: float = float(buy_above_last_sell_penalty)
+        self._use_dynamic_gbm: bool = crypto_prices is None
+        self.gbm_kwargs: dict[str, Any] = (
+            dict(gbm_kwargs) if gbm_kwargs is not None else {}
+        )
+        self._configured_max_holding_steps: int | None = max_holding_steps
 
-        self.start_step: int = start_step
-        self.episode_length: int = int(prices_arr.shape[0] - start_step - 1)
-        self.max_holding_steps: int = (
-            self.episode_length if max_holding_steps is None else max_holding_steps
-        )
-        self.price_features: np.ndarray = np.ascontiguousarray(
-            raw_features, dtype=np.float32
-        )
-        self.feature_names: list[str] = [
-            *price_feature_names,
-            *ENDOGENOUS_FEATURE_NAMES,
-        ]
+        self.crypto_prices: np.ndarray
+        self.start_step: int
+        self.episode_length: int
+        self.max_holding_steps: int
+        self.price_features: np.ndarray
+        self.feature_names: list[str]
+
+        if crypto_prices is None:
+            initial_prices: Sequence[float] | np.ndarray = generate_gbm_regimes(
+                **self.gbm_kwargs
+            )["close_eur"].to_numpy(dtype=np.float64)
+        else:
+            initial_prices = crypto_prices
+        self._set_price_series(initial_prices)
 
         self.action_space = gym.spaces.Discrete(len(Actions))
         f32_bounds = np.finfo(np.float32)
@@ -144,6 +140,35 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
         self.entry_price: float | None = None
         self.entry_step: int | None = None
         self.last_sell_price: float | None = None
+
+    def _set_price_series(self, crypto_prices: Sequence[float] | np.ndarray) -> None:
+        """Precompute stationary price features and episode bounds for a price series."""
+        raw_features, price_feature_names, start_step = (
+            compute_stationary_price_features(
+                crypto_prices,
+                log_ret_window=self.log_ret_window,
+                zscore_window=self.zscore_window,
+            )
+        )
+        prices_arr = np.asarray(crypto_prices, dtype=np.float64)
+        if prices_arr.shape[0] <= start_step + 1:
+            raise ValueError(
+                f"crypto_prices length ({prices_arr.shape[0]}) must exceed warmup "
+                f"plus one step ({start_step + 1})."
+            )
+        self.crypto_prices = prices_arr
+        self.start_step = start_step
+        self.episode_length = int(prices_arr.shape[0] - start_step - 1)
+        self.max_holding_steps = (
+            self.episode_length
+            if self._configured_max_holding_steps is None
+            else self._configured_max_holding_steps
+        )
+        self.price_features = np.ascontiguousarray(raw_features, dtype=np.float32)
+        self.feature_names = [
+            *price_feature_names,
+            *ENDOGENOUS_FEATURE_NAMES,
+        ]
 
     @staticmethod
     def _validate_config(
@@ -215,6 +240,9 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
             Tuple of ``(initial_observation, info_dict)``.
         """
         super().reset(seed=seed)
+        if self._use_dynamic_gbm:
+            gbm_df = generate_gbm_regimes(**{**self.gbm_kwargs, "seed": self.np_random})
+            self._set_price_series(gbm_df["close_eur"].to_numpy(dtype=np.float64))
         self.balance = self.initial_balance
         self.crypto_holdings = 0.0
         self.current_step = self.start_step
