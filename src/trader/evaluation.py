@@ -34,7 +34,7 @@ def main() -> None:
         "initial_price": 100.0,
     }
     # Available reward_fn: reward_realized_trade, reward_step_excess_return,
-    # reward_hybrid_terminal_excess
+    # reward_hybrid_terminal_excess, reward_baseline_delta, reward_vs_baseline_ratio
     # Available success_fn: success_vs_buy_and_hold, success_vs_gross_buy_and_hold,
     # success_vs_initial_balance
     base_env = CryptoTraderEnv(

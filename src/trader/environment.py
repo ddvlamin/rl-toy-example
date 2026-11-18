@@ -94,6 +94,39 @@ def reward_hybrid_terminal_excess(
     return float(reward)
 
 
+def reward_baseline_delta(
+    env: CryptoTraderEnv,
+    trade_reward: float,
+    prev_portfolio_value: float,
+    prev_price: float,
+    terminated: bool,
+) -> float:
+    """Compute step change in (portfolio_value - baseline_value) / initial_balance."""
+    del trade_reward, terminated
+    start_price = float(env.crypto_prices[env.start_step])
+    fee_factor = 1.0 - env.transaction_fee_percent
+    prev_baseline = env.initial_balance * fee_factor * (prev_price / start_price)
+    current_baseline = env.get_baseline_value(include_fee=True)
+    current_portfolio = env._get_assets_value()
+    delta_gap = (current_portfolio - current_baseline) - (
+        prev_portfolio_value - prev_baseline
+    )
+    return float(delta_gap / env.initial_balance)
+
+
+def reward_vs_baseline_ratio(
+    env: CryptoTraderEnv,
+    trade_reward: float,
+    prev_portfolio_value: float,
+    prev_price: float,
+    terminated: bool,
+) -> float:
+    """Compute relative outperformance (portfolio_value - baseline_value) / baseline_value."""
+    del trade_reward, prev_portfolio_value, prev_price, terminated
+    baseline_value = env.get_baseline_value(include_fee=True)
+    return float((env._get_assets_value() - baseline_value) / baseline_value)
+
+
 class Actions(IntEnum):
     """Discrete trading actions available to the agent."""
 

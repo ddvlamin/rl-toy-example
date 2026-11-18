@@ -23,9 +23,11 @@ from trader.callbacks import (
 from trader.environment import (
     Actions,
     CryptoTraderEnv,
+    reward_baseline_delta,
     reward_hybrid_terminal_excess,
     reward_realized_trade,
     reward_step_excess_return,
+    reward_vs_baseline_ratio,
     success_vs_buy_and_hold,
     success_vs_gross_buy_and_hold,
     success_vs_initial_balance,
@@ -578,3 +580,54 @@ def test_custom_reward_functions_step_excess_and_hybrid_terminal() -> None:
         CryptoTraderEnv(crypto_prices=prices, reward_fn="invalid")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="success_fn"):
         CryptoTraderEnv(crypto_prices=prices, success_fn="invalid")  # type: ignore[arg-type]
+
+
+def test_reward_baseline_delta_and_vs_baseline_ratio() -> None:
+    """Verify reward_baseline_delta telescoping property and reward_vs_baseline_ratio."""
+    prices = np.linspace(95.0, 100.0, 65)
+    prices[60] = 100.0
+    prices[61] = 110.0
+    prices[62] = 99.0
+    prices[63] = 105.0
+    prices[64] = 120.0
+
+    env_delta = CryptoTraderEnv(
+        initial_balance=1000.0,
+        crypto_prices=prices,
+        transaction_fee_percent=0.01,
+        reward_fn=reward_baseline_delta,
+    )
+    env_delta.reset()
+    v0 = env_delta.initial_balance
+    b0 = env_delta.get_baseline_value(include_fee=True)  # 990.0
+
+    # Step 60 -> 61: Hold in cash (portfolio stays 1000, baseline goes 990 -> 1089)
+    _, r1, _, _, info1 = env_delta.step(int(Actions.Hold))
+    expected_r1 = ((1000.0 - 1089.0) - (v0 - b0)) / v0
+    assert r1 == pytest.approx(expected_r1, abs=1e-12)
+
+    total_reward = r1
+    terminated = False
+    info_last = info1
+    for action in (int(Actions.Buy), int(Actions.Hold), int(Actions.Sell)):
+        _, r_step, terminated, _, info_last = env_delta.step(action)
+        total_reward += r_step
+    assert terminated is True
+
+    expected_total = (
+        (float(info_last["portfolio_value"]) - float(info_last["baseline_value"]))
+        - (v0 - b0)
+    ) / v0
+    assert total_reward == pytest.approx(expected_total, abs=1e-12)
+
+    env_ratio = CryptoTraderEnv(
+        initial_balance=1000.0,
+        crypto_prices=prices,
+        transaction_fee_percent=0.01,
+        reward_fn=reward_vs_baseline_ratio,
+    )
+    env_ratio.reset()
+    _, r_ratio_1, _, _, info_ratio_1 = env_ratio.step(int(Actions.Hold))
+    b1 = float(info_ratio_1["baseline_value"])
+    v1 = float(info_ratio_1["portfolio_value"])
+    assert r_ratio_1 == pytest.approx((v1 - b1) / b1, abs=1e-12)
