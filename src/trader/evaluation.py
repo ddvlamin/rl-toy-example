@@ -10,7 +10,12 @@ from sb3_contrib import MaskablePPO
 from sb3_contrib.common.maskable.utils import get_action_masks
 from stable_baselines3.common.vec_env import DummyVecEnv
 
-from trader.environment import Actions, CryptoTraderEnv
+from trader.environment import (
+    Actions,
+    CryptoTraderEnv,
+    reward_hybrid_terminal_excess,
+    success_vs_buy_and_hold,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -28,11 +33,18 @@ def main() -> None:
         "ou_sigma": 0.0040,
         "initial_price": 100.0,
     }
+    # Available reward_fn: reward_realized_trade, reward_step_excess_return,
+    # reward_hybrid_terminal_excess
+    # Available success_fn: success_vs_buy_and_hold, success_vs_gross_buy_and_hold,
+    # success_vs_initial_balance
     base_env = CryptoTraderEnv(
         initial_balance=1000.0,
+        transaction_fee_percent=0.001,
         log_ret_window=10,
         zscore_window=60,
         gbm_kwargs=gbm_kwargs,
+        reward_fn=reward_hybrid_terminal_excess,
+        success_fn=success_vs_buy_and_hold,
     )
 
     eval_env = DummyVecEnv([lambda: base_env])

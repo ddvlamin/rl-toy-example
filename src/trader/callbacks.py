@@ -125,6 +125,7 @@ class EpisodeSummaryCallback(BaseCallback):
             initial_balance = float(self.training_env.get_attr("initial_balance")[0])
 
             final_asset_value = float(info.get("portfolio_value", initial_balance))
+            baseline_value = float(info.get("baseline_value", initial_balance))
             balance = float(info.get("balance", initial_balance))
             crypto_holdings = float(info.get("crypto_holdings", 0.0))
             current_price = float(info.get("current_price", 0.0))
@@ -133,12 +134,14 @@ class EpisodeSummaryCallback(BaseCallback):
 
             if self.verbose > 0 and episode is not None:
                 logger.info(
-                    "Episode End (t=%d) | len=%s | rew=%s | value=%.2f | PnL=%.2f | "
-                    "balance=%.2f | holdings=%.6f | price=%.2f | entry_price=%.2f",
+                    "Episode End (t=%d) | len=%s | rew=%s | value=%.2f | "
+                    "baseline=%.2f | PnL=%.2f | balance=%.2f | holdings=%.6f | "
+                    "price=%.2f | entry_price=%.2f",
                     self.num_timesteps,
                     episode["l"],
                     episode["r"],
                     final_asset_value,
+                    baseline_value,
                     final_asset_value - initial_balance,
                     balance,
                     crypto_holdings,

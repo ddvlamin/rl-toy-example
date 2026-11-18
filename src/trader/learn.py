@@ -14,7 +14,11 @@ from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.vec_env import DummyVecEnv
 
 from trader.callbacks import EpisodeLogger, EpisodeSummaryCallback
-from trader.environment import CryptoTraderEnv
+from trader.environment import (
+    CryptoTraderEnv,
+    reward_hybrid_terminal_excess,
+    success_vs_buy_and_hold,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -36,12 +40,19 @@ def main() -> None:
         "ou_sigma": 0.0040,
         "initial_price": 100.0,
     }
+    # Available reward_fn: reward_realized_trade, reward_step_excess_return,
+    # reward_hybrid_terminal_excess
+    # Available success_fn: success_vs_buy_and_hold, success_vs_gross_buy_and_hold,
+    # success_vs_initial_balance
     base_env = CryptoTraderEnv(
         initial_balance=1000.0,
+        transaction_fee_percent=0.001,
         log_ret_window=10,
         zscore_window=60,
         buy_above_last_sell_penalty=0.01,
         gbm_kwargs=gbm_kwargs,
+        reward_fn=reward_hybrid_terminal_excess,
+        success_fn=success_vs_buy_and_hold,
     )
     episode_length = base_env.episode_length
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from enum import IntEnum
 from typing import Any, ClassVar
 
@@ -22,6 +22,76 @@ ENDOGENOUS_FEATURE_NAMES: tuple[str, ...] = (
     "rel_to_last_sell",
     "holding_steps_norm",
 )
+
+SuccessFn = Callable[["CryptoTraderEnv"], bool]
+RewardFn = Callable[["CryptoTraderEnv", float, float, float, bool], float]
+
+
+def success_vs_initial_balance(env: CryptoTraderEnv) -> bool:
+    """Return True if portfolio mark-to-market value exceeds initial balance."""
+    return bool(env._get_assets_value() > env.initial_balance)
+
+
+def success_vs_buy_and_hold(env: CryptoTraderEnv) -> bool:
+    """Return True if portfolio value exceeds fee-adjusted Buy-and-Hold baseline."""
+    return bool(env._get_assets_value() > env.get_baseline_value(include_fee=True))
+
+
+def success_vs_gross_buy_and_hold(env: CryptoTraderEnv) -> bool:
+    """Return True if portfolio value exceeds gross Buy-and-Hold index return."""
+    return bool(env._get_assets_value() > env.get_baseline_value(include_fee=False))
+
+
+def reward_realized_trade(
+    env: CryptoTraderEnv,
+    trade_reward: float,
+    prev_portfolio_value: float,
+    prev_price: float,
+    terminated: bool,
+) -> float:
+    """Compute realized round-trip trade reward with holding and exit shaping."""
+    del prev_portfolio_value, prev_price
+    reward = trade_reward
+    if env.crypto_holdings > 0.0:
+        reward -= env.holding_penalty
+        if terminated and env.entry_price is not None:
+            current_price = float(env.crypto_prices[env.current_step])
+            reward += env._compute_exit_reward(current_price, env.entry_price)
+    return float(reward)
+
+
+def reward_step_excess_return(
+    env: CryptoTraderEnv,
+    trade_reward: float,
+    prev_portfolio_value: float,
+    prev_price: float,
+    terminated: bool,
+) -> float:
+    """Compute step-by-step differential return over Buy-and-Hold market return."""
+    del trade_reward, terminated
+    agent_ret = (env._get_assets_value() - prev_portfolio_value) / prev_portfolio_value
+    current_price = float(env.crypto_prices[env.current_step])
+    market_ret = (current_price - prev_price) / prev_price
+    return float(agent_ret - market_ret)
+
+
+def reward_hybrid_terminal_excess(
+    env: CryptoTraderEnv,
+    trade_reward: float,
+    prev_portfolio_value: float,
+    prev_price: float,
+    terminated: bool,
+) -> float:
+    """Compute realized trade rewards plus terminal excess over Buy-and-Hold."""
+    reward = reward_realized_trade(
+        env, trade_reward, prev_portfolio_value, prev_price, terminated
+    )
+    if terminated:
+        excess = (
+            env._get_assets_value() - env.get_baseline_value(include_fee=True)
+        ) / env.initial_balance
+        reward += excess
+    return float(reward)
 
 
 class Actions(IntEnum):
@@ -59,6 +129,8 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
         holding_penalty: float = 0.0001,
         buy_above_last_sell_penalty: float = 0.01,
         gbm_kwargs: dict[str, Any] | None = None,
+        reward_fn: RewardFn = reward_realized_trade,
+        success_fn: SuccessFn = success_vs_buy_and_hold,
     ) -> None:
         """Initialize the trading environment and precompute price signal features.
 
@@ -83,8 +155,17 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
                 when buying at ``P_t > P_last_sell``.
             gbm_kwargs: Optional keyword arguments forwarded to
                 ``generate_gbm_regimes`` when ``crypto_prices`` is ``None``.
+            reward_fn: Callable computing scalar step reward. Defaults to
+                ``reward_realized_trade``.
+            success_fn: Callable evaluating ``info["is_success"]``. Defaults to
+                ``success_vs_buy_and_hold``.
         """
         super().__init__()
+
+        if not callable(reward_fn):
+            raise TypeError("reward_fn must be callable.")
+        if not callable(success_fn):
+            raise TypeError("success_fn must be callable.")
 
         self._validate_config(
             initial_balance=initial_balance,
@@ -109,6 +190,8 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
             dict(gbm_kwargs) if gbm_kwargs is not None else {}
         )
         self._configured_max_holding_steps: int | None = max_holding_steps
+        self.reward_fn: RewardFn = reward_fn
+        self.success_fn: SuccessFn = success_fn
 
         self.crypto_prices: np.ndarray
         self.start_step: int
@@ -267,29 +350,35 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
                 "Cannot call step() on a terminated episode; call reset() first."
             )
 
-        reward = self._execute_trade(action)
+        prev_price = float(self.crypto_prices[self.current_step])
+        prev_portfolio_value = self._get_assets_value()
+
+        trade_reward = self._execute_trade(action)
 
         self.current_step += 1
         terminated = bool(self.current_step >= self.crypto_prices.shape[0] - 1)
         current_price = float(self.crypto_prices[self.current_step])
 
-        if self.crypto_holdings > 0.0:
-            reward -= self.holding_penalty
-            if terminated and self.entry_price is not None:
-                reward += self._compute_exit_reward(current_price, self.entry_price)
+        reward = float(
+            self.reward_fn(
+                self, trade_reward, prev_portfolio_value, prev_price, terminated
+            )
+        )
 
         current_portfolio_value = self._get_assets_value()
+        baseline_value = self.get_baseline_value(include_fee=True)
         obs = self._get_observation()
         info: dict[str, Any] = {
-            "is_success": bool(current_portfolio_value > self.initial_balance),
+            "is_success": bool(self.success_fn(self)),
             "portfolio_value": current_portfolio_value,
+            "baseline_value": baseline_value,
             "balance": self.balance,
             "crypto_holdings": self.crypto_holdings,
             "current_price": current_price,
             "entry_price": self.entry_price,
             "step": self.current_step,
         }
-        return obs, float(reward), terminated, False, info
+        return obs, reward, terminated, False, info
 
     def _compute_exit_reward(self, exit_price: float, entry_price: float) -> float:
         """Compute realized round-trip return after fees and target-profit penalty."""
@@ -379,6 +468,21 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
         """Compute total portfolio mark-to-market value in high-precision float."""
         current_price = float(self.crypto_prices[self.current_step])
         return self.balance + self.crypto_holdings * current_price
+
+    def get_baseline_value(self, include_fee: bool = True) -> float:
+        """Compute Buy-and-Hold baseline value at ``current_step`` from ``start_step``.
+
+        Args:
+            include_fee: When ``True``, deducts the initial buy fee so the
+                benchmark is directly comparable to the agent's portfolio.
+
+        Returns:
+            Mark-to-market Buy-and-Hold baseline portfolio value in fiat.
+        """
+        start_price = float(self.crypto_prices[self.start_step])
+        current_price = float(self.crypto_prices[self.current_step])
+        fee_factor = 1.0 - self.transaction_fee_percent if include_fee else 1.0
+        return self.initial_balance * fee_factor * (current_price / start_price)
 
     def render(self) -> None:
         """Log human-readable portfolio state at the current step."""

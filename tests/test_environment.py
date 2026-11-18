@@ -20,7 +20,16 @@ from trader.callbacks import (
     EpisodeSummaryCallback,
     StopTrainingOnEpisodeCount,
 )
-from trader.environment import Actions, CryptoTraderEnv
+from trader.environment import (
+    Actions,
+    CryptoTraderEnv,
+    reward_hybrid_terminal_excess,
+    reward_realized_trade,
+    reward_step_excess_return,
+    success_vs_buy_and_hold,
+    success_vs_gross_buy_and_hold,
+    success_vs_initial_balance,
+)
 from trader.random_walk import generate_gbm_regimes
 from trader.signals import build_stationary_features
 
@@ -446,3 +455,126 @@ def test_env_reset_generates_new_gbm_series_each_time() -> None:
     obs3, _ = env.reset(seed=101)
     np.testing.assert_allclose(prices1, env.crypto_prices)
     np.testing.assert_allclose(obs1, obs3)
+
+
+def test_custom_success_functions_and_baseline_value() -> None:
+    """Verify baseline_value and pluggable success_fn options across bull/bear paths."""
+    # Bullish path: 100.0 at start_step=60 -> 120.0 at terminal step=64
+    bull_prices = np.linspace(95.0, 100.0, 65)
+    bull_prices[60:] = np.linspace(100.0, 120.0, 5)
+
+    env_bh = CryptoTraderEnv(
+        initial_balance=1000.0,
+        crypto_prices=bull_prices,
+        transaction_fee_percent=0.01,
+        success_fn=success_vs_buy_and_hold,
+    )
+    env_gross = CryptoTraderEnv(
+        initial_balance=1000.0,
+        crypto_prices=bull_prices,
+        transaction_fee_percent=0.01,
+        success_fn=success_vs_gross_buy_and_hold,
+    )
+
+    env_bh.reset()
+    env_gross.reset()
+    terminated = False
+    info_bh: dict[str, object] = {}
+    info_gross: dict[str, object] = {}
+    while not terminated:
+        _, _, terminated, _, info_bh = env_bh.step(int(Actions.Hold))
+        _, _, _, _, info_gross = env_gross.step(int(Actions.Hold))
+
+    assert env_bh.get_baseline_value(include_fee=True) == pytest.approx(1188.0)
+    assert env_bh.get_baseline_value(include_fee=False) == pytest.approx(1200.0)
+    assert info_bh["baseline_value"] == pytest.approx(1188.0)
+    assert info_bh["is_success"] is False
+    assert info_gross["is_success"] is False
+
+    # Bearish path: 100.0 at start_step=60 -> 80.0 at terminal step=64
+    bear_prices = np.linspace(95.0, 100.0, 65)
+    bear_prices[60:] = np.linspace(100.0, 80.0, 5)
+
+    env_bear_bh = CryptoTraderEnv(
+        initial_balance=1000.0,
+        crypto_prices=bear_prices,
+        transaction_fee_percent=0.01,
+        success_fn=success_vs_buy_and_hold,
+    )
+    env_bear_init = CryptoTraderEnv(
+        initial_balance=1000.0,
+        crypto_prices=bear_prices,
+        transaction_fee_percent=0.01,
+        success_fn=success_vs_initial_balance,
+    )
+
+    env_bear_bh.reset()
+    env_bear_init.reset()
+    terminated = False
+    info_bear_bh: dict[str, object] = {}
+    info_bear_init: dict[str, object] = {}
+    while not terminated:
+        _, _, terminated, _, info_bear_bh = env_bear_bh.step(int(Actions.Hold))
+        _, _, _, _, info_bear_init = env_bear_init.step(int(Actions.Hold))
+
+    assert info_bear_bh["baseline_value"] == pytest.approx(792.0)
+    assert info_bear_bh["is_success"] is True
+    assert info_bear_init["is_success"] is False
+
+
+def test_custom_reward_functions_step_excess_and_hybrid_terminal() -> None:
+    """Verify reward_step_excess_return, reward_hybrid_terminal_excess, and validation."""
+    prices = np.linspace(95.0, 100.0, 65)
+    prices[60] = 100.0
+    prices[61] = 110.0  # +10%
+    prices[62] = 99.0  # -10%
+    prices[63] = 105.0
+    prices[64] = 120.0
+
+    env_excess = CryptoTraderEnv(
+        initial_balance=1000.0,
+        crypto_prices=prices,
+        transaction_fee_percent=0.01,
+        reward_fn=reward_step_excess_return,
+    )
+    env_excess.reset()
+    _, rew_up, _, _, _ = env_excess.step(int(Actions.Hold))
+    assert rew_up == pytest.approx(-0.10, abs=1e-12)
+    _, rew_down, _, _, _ = env_excess.step(int(Actions.Hold))
+    assert rew_down == pytest.approx(+0.10, abs=1e-12)
+
+    env_realized = CryptoTraderEnv(
+        initial_balance=1000.0,
+        crypto_prices=prices,
+        transaction_fee_percent=0.01,
+        reward_fn=reward_realized_trade,
+    )
+    env_hybrid = CryptoTraderEnv(
+        initial_balance=1000.0,
+        crypto_prices=prices,
+        transaction_fee_percent=0.01,
+        reward_fn=reward_hybrid_terminal_excess,
+    )
+    env_realized.reset()
+    env_hybrid.reset()
+
+    # Step 60->61 (Hold in cash): intermediate steps match reward_realized_trade
+    _, r_real_1, _, _, _ = env_realized.step(int(Actions.Hold))
+    _, r_hyb_1, _, _, _ = env_hybrid.step(int(Actions.Hold))
+    assert r_hyb_1 == pytest.approx(r_real_1, abs=1e-12)
+
+    terminated = False
+    r_real_last = 0.0
+    r_hyb_last = 0.0
+    info_hyb: dict[str, object] = {}
+    while not terminated:
+        _, r_real_last, _, _, _ = env_realized.step(int(Actions.Hold))
+        _, r_hyb_last, terminated, _, info_hyb = env_hybrid.step(int(Actions.Hold))
+
+    expected_excess = (1000.0 - float(info_hyb["baseline_value"])) / 1000.0
+    assert r_hyb_last == pytest.approx(r_real_last + expected_excess, abs=1e-12)
+
+    with pytest.raises(TypeError, match="reward_fn"):
+        CryptoTraderEnv(crypto_prices=prices, reward_fn="invalid")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="success_fn"):
+        CryptoTraderEnv(crypto_prices=prices, success_fn="invalid")  # type: ignore[arg-type]
