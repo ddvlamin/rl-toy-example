@@ -18,6 +18,8 @@ from trader.environment import (
     CryptoTraderEnv,
     reward_hybrid_terminal_excess,
     success_vs_buy_and_hold,
+    reward_baseline_delta,
+    reward_step_excess_return,
 )
 
 logger = logging.getLogger(__name__)
@@ -50,6 +52,8 @@ def main() -> None:
         log_ret_window=10,
         zscore_window=60,
         buy_above_last_sell_penalty=0.01,
+        target_profit=0.05,
+        below_target_penalty=0.02,
         gbm_kwargs=gbm_kwargs,
         reward_fn=reward_hybrid_terminal_excess,
         success_fn=success_vs_buy_and_hold,
@@ -77,7 +81,7 @@ def main() -> None:
     )
     model.set_logger(sb3_logger)
 
-    num_episodes_to_train = 5000
+    num_episodes_to_train = 10000
     total_timesteps_estimate = num_episodes_to_train * episode_length
 
     episode_log_callback = EpisodeSummaryCallback(verbose=1)
