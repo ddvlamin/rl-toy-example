@@ -84,10 +84,15 @@ def test_observation_space_and_cash_hold_zero_reward() -> None:
         log_ret_window=10,
         zscore_window=60,
     )
-    assert env.observation_space.shape == (19,)
+    assert env.observation_space.shape == (22,)
     assert env.observation_space.dtype == np.float32
     assert env.start_step == 60
     assert env.episode_length == 130 - 60 - 1
+    assert env.feature_names[-7:-4] == [
+        "log_vr_5",
+        "drift_to_noise",
+        "mean_pullback_20",
+    ]
     assert env.feature_names[-4:] == [
         "position",
         "unrealized_pnl",
@@ -98,9 +103,9 @@ def test_observation_space_and_cash_hold_zero_reward() -> None:
     obs, info = env.reset()
     assert info == {}
     np.testing.assert_allclose(
-        obs[:15], expected_price_df.iloc[0].to_numpy(dtype=np.float32), atol=1e-6
+        obs[:18], expected_price_df.iloc[0].to_numpy(dtype=np.float32), atol=1e-6
     )
-    np.testing.assert_allclose(obs[15:], np.zeros(4, dtype=np.float32))
+    np.testing.assert_allclose(obs[18:], np.zeros(4, dtype=np.float32))
 
     step_idx = 0
     terminated = False
@@ -111,11 +116,11 @@ def test_observation_space_and_cash_hold_zero_reward() -> None:
         assert not truncated
         assert "is_success" in step_info
         np.testing.assert_allclose(
-            obs[:15],
+            obs[:18],
             expected_price_df.iloc[step_idx].to_numpy(dtype=np.float32),
             atol=1e-6,
         )
-        np.testing.assert_allclose(obs[15:], np.zeros(4, dtype=np.float32))
+        np.testing.assert_allclose(obs[18:], np.zeros(4, dtype=np.float32))
 
     assert step_idx == env.episode_length
 
@@ -194,7 +199,7 @@ def test_condition_aware_shaping_buy_above_last_sell() -> None:
     obs_rebuy, rew_rebuy, _, _, _ = env.step(int(Actions.Buy))
 
     assert rew_rebuy == pytest.approx(-0.015 - 0.0001, abs=1e-12)
-    assert obs_rebuy[15] == pytest.approx(1.0)
+    assert obs_rebuy[18] == pytest.approx(1.0)
 
     # Unmasked direct Buy while already holding is a safe no-op (only holding penalty)
     holdings_before = env.crypto_holdings
@@ -217,32 +222,32 @@ def test_endogenous_portfolio_features_lifecycle() -> None:
         max_holding_steps=100,
     )
     obs0, _ = env.reset()
-    np.testing.assert_allclose(obs0[15:], np.zeros(4, dtype=np.float32))
+    np.testing.assert_allclose(obs0[18:], np.zeros(4, dtype=np.float32))
 
     entry_price = float(prices[env.current_step])
     obs_buy, _, _, _, _ = env.step(int(Actions.Buy))
     price_1 = float(prices[env.current_step])
-    assert obs_buy[15] == pytest.approx(1.0)
-    assert obs_buy[16] == pytest.approx((price_1 - entry_price) / entry_price, abs=1e-6)
-    assert obs_buy[17] == pytest.approx(0.0)
-    assert obs_buy[18] == pytest.approx(0.01, abs=1e-6)
+    assert obs_buy[18] == pytest.approx(1.0)
+    assert obs_buy[19] == pytest.approx((price_1 - entry_price) / entry_price, abs=1e-6)
+    assert obs_buy[20] == pytest.approx(0.0)
+    assert obs_buy[21] == pytest.approx(0.01, abs=1e-6)
 
     for _ in range(11):
         obs_12, _, _, _, _ = env.step(int(Actions.Hold))
     price_12 = float(prices[env.current_step])
-    assert obs_12[15] == pytest.approx(1.0)
-    assert obs_12[16] == pytest.approx((price_12 - entry_price) / entry_price, abs=1e-6)
-    assert obs_12[18] == pytest.approx(0.12, abs=1e-6)
+    assert obs_12[18] == pytest.approx(1.0)
+    assert obs_12[19] == pytest.approx((price_12 - entry_price) / entry_price, abs=1e-6)
+    assert obs_12[21] == pytest.approx(0.12, abs=1e-6)
 
     sell_price = float(prices[env.current_step])
     obs_sell, _, _, _, _ = env.step(int(Actions.Sell))
     price_after_sell = float(prices[env.current_step])
-    assert obs_sell[15] == pytest.approx(0.0)
-    assert obs_sell[16] == pytest.approx(0.0)
-    assert obs_sell[17] == pytest.approx(
+    assert obs_sell[18] == pytest.approx(0.0)
+    assert obs_sell[19] == pytest.approx(0.0)
+    assert obs_sell[20] == pytest.approx(
         (price_after_sell - sell_price) / sell_price, abs=1e-6
     )
-    assert obs_sell[18] == pytest.approx(0.0)
+    assert obs_sell[21] == pytest.approx(0.0)
 
     with pytest.raises(ValueError, match="Invalid action"):
         env.step(99)

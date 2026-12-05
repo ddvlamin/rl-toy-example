@@ -9,11 +9,15 @@ import pandas as pd
 from numpy.lib.stride_tricks import sliding_window_view
 
 EPSILON: float = 1e-8
+VR_LAG: int = 5
+VR_EPSILON: float = 1e-12
 RSI_WINDOW: int = 14
 BB_WINDOW: int = 20
 BB_NUM_STD: float = 2.0
 SMA_SHORT_WINDOW: int = 10
 SMA_LONG_WINDOW: int = 50
+PULLBACK_WINDOW: int = 20
+PULLBACK_MEAN_WINDOW: int = 30
 
 
 def subsample_data(df: pd.DataFrame, freq: str = "h") -> pd.DataFrame:
@@ -77,24 +81,37 @@ def _rolling_std(values: np.ndarray, window: int, ddof: int = 1) -> np.ndarray:
     return result
 
 
-def _compute_normalized_log_returns(
+def _compute_log_return_stats(
     prices_arr: np.ndarray,
-    log_ret_window: int,
     zscore_window: int,
-) -> np.ndarray:
-    """Compute k-step rolling log returns standardized by trailing W-step Z-score."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute log prices, 1-step log returns, and trailing W-step moments."""
     n = prices_arr.shape[0]
+    log_prices = np.log(prices_arr)
     log_ret = np.full(n, np.nan, dtype=np.float64)
     if n > 1:
-        log_ret[1:] = np.diff(np.log(prices_arr))
+        log_ret[1:] = np.diff(log_prices)
 
     roll_mean = np.full(n, np.nan, dtype=np.float64)
     roll_std = np.full(n, np.nan, dtype=np.float64)
+    roll_var = np.full(n, np.nan, dtype=np.float64)
     if n > zscore_window:
         w_views = sliding_window_view(log_ret[1:], window_shape=zscore_window)
         roll_mean[zscore_window:] = w_views.mean(axis=1)
-        roll_std[zscore_window:] = w_views.std(axis=1, ddof=1)
+        roll_var[zscore_window:] = w_views.var(axis=1, ddof=1)
+        roll_std[zscore_window:] = np.sqrt(roll_var[zscore_window:])
 
+    return log_prices, log_ret, roll_mean, roll_std, roll_var
+
+
+def _compute_normalized_log_returns(
+    log_ret: np.ndarray,
+    roll_mean: np.ndarray,
+    roll_std: np.ndarray,
+    log_ret_window: int,
+) -> np.ndarray:
+    """Compute k-step rolling log returns standardized by trailing W-step Z-score."""
+    n = log_ret.shape[0]
     r_window = np.full((n, log_ret_window), np.nan, dtype=np.float64)
     if n >= log_ret_window:
         r_window[log_ret_window - 1 :] = sliding_window_view(
@@ -102,6 +119,54 @@ def _compute_normalized_log_returns(
         )
 
     return (r_window - roll_mean[:, np.newaxis]) / (roll_std[:, np.newaxis] + EPSILON)
+
+
+def _compute_log_variance_ratio(
+    log_prices: np.ndarray,
+    var_1: np.ndarray,
+    zscore_window: int,
+    lag: int = VR_LAG,
+) -> np.ndarray:
+    """Compute clipped causal log q-step Variance Ratio over the trailing W window."""
+    n = log_prices.shape[0]
+    var_q = np.full(n, np.nan, dtype=np.float64)
+    vr_count = max(zscore_window - lag + 1, 2)
+    first_valid = lag + vr_count - 1
+    if n > first_valid:
+        r_q = log_prices[lag:] - log_prices[:-lag]
+        var_q[first_valid:] = sliding_window_view(r_q, window_shape=vr_count).var(
+            axis=1, ddof=1
+        )
+
+    vr_q = (var_q + lag * VR_EPSILON) / (lag * (var_1 + VR_EPSILON))
+    return np.clip(np.log(vr_q), -1.0, 1.0)
+
+
+def _compute_mean_pullback(
+    prices_arr: np.ndarray,
+    pullback_window: int = PULLBACK_WINDOW,
+    mean_window: int = PULLBACK_MEAN_WINDOW,
+) -> np.ndarray:
+    """Compute trailing mean of rolling fractional pullback from local peak."""
+    n = prices_arr.shape[0]
+    pullback = np.full(n, np.nan, dtype=np.float64)
+    if n >= pullback_window:
+        roll_peak = sliding_window_view(prices_arr, window_shape=pullback_window).max(
+            axis=1
+        )
+        slice_prices = prices_arr[pullback_window - 1 :]
+        pullback[pullback_window - 1 :] = (roll_peak - slice_prices) / (
+            roll_peak + EPSILON
+        )
+
+    mean_pullback = np.full(n, np.nan, dtype=np.float64)
+    first_valid = pullback_window + mean_window - 2
+    if n > first_valid:
+        valid_pullback = pullback[pullback_window - 1 :]
+        mean_pullback[first_valid:] = sliding_window_view(
+            valid_pullback, window_shape=mean_window
+        ).mean(axis=1)
+    return mean_pullback
 
 
 def _compute_centered_rsi(prices_arr: np.ndarray) -> np.ndarray:
@@ -135,22 +200,30 @@ def compute_stationary_price_features(
     2. Zero-centered 14-period Wilder RSI in ``[-0.5, 0.5]``.
     3. Zero-centered 20-period Bollinger Band %B (``%B - 0.5``).
     4. Fractional distances from 10/50-period SMAs and 10/50 SMA spread.
+    5. Causal regime-detection features: clipped log 5-step Variance Ratio
+       (``log_vr_5``), clipped trailing drift-to-noise ratio
+       (``drift_to_noise``), and trailing 30-step mean of 20-period fractional
+       pullback (``mean_pullback_20``).
 
     Args:
         prices: Strictly positive, finite 1D sequence of asset prices.
         log_ret_window: Lookback horizon ``k`` for stacked log returns.
-        zscore_window: Trailing estimation window ``W`` (``W >= k``) for Z-score.
+        zscore_window: Trailing estimation window ``W`` (``W >= k``) for
+            log-return Z-score, ``log_vr_5``, and ``drift_to_noise``.
 
     Returns:
         A tuple ``(feature_matrix, feature_names, start_step)`` where
-        ``feature_matrix`` has shape ``(len(prices), log_ret_window + 5)`` with
+        ``feature_matrix`` has shape ``(len(prices), log_ret_window + 8)`` with
         warmup rows ``[:start_step]`` containing ``NaN`` and rows ``[start_step:]``
         guaranteed finite.
     """
     prices_arr = _validate_price_inputs(prices, log_ret_window, zscore_window)
 
+    log_prices, log_ret, roll_mean, roll_std, var_1 = _compute_log_return_stats(
+        prices_arr, zscore_window=zscore_window
+    )
     norm_log_ret_window = _compute_normalized_log_returns(
-        prices_arr, log_ret_window=log_ret_window, zscore_window=zscore_window
+        log_ret, roll_mean, roll_std, log_ret_window=log_ret_window
     )
     rsi_centered = _compute_centered_rsi(prices_arr)
 
@@ -166,6 +239,16 @@ def compute_stationary_price_features(
     dist_sma50 = (prices_arr - sma50) / (sma50 + EPSILON)
     sma_cross_ratio = (sma10 - sma50) / (sma50 + EPSILON)
 
+    log_vr_5 = _compute_log_variance_ratio(
+        log_prices, var_1, zscore_window=zscore_window, lag=VR_LAG
+    )
+    drift_to_noise = np.clip(roll_mean / (roll_std + EPSILON), -1.0, 1.0)
+    mean_pullback_20 = _compute_mean_pullback(
+        prices_arr,
+        pullback_window=PULLBACK_WINDOW,
+        mean_window=PULLBACK_MEAN_WINDOW,
+    )
+
     feature_matrix = np.column_stack(
         [
             norm_log_ret_window,
@@ -174,6 +257,9 @@ def compute_stationary_price_features(
             dist_sma10,
             dist_sma50,
             sma_cross_ratio,
+            log_vr_5,
+            drift_to_noise,
+            mean_pullback_20,
         ]
     )
     feature_names = [
@@ -184,6 +270,9 @@ def compute_stationary_price_features(
         "dist_sma10",
         "dist_sma50",
         "sma_cross_ratio",
+        "log_vr_5",
+        "drift_to_noise",
+        "mean_pullback_20",
     ]
     start_step = max(
         zscore_window,
@@ -191,6 +280,7 @@ def compute_stationary_price_features(
         BB_WINDOW - 1,
         SMA_SHORT_WINDOW - 1,
         SMA_LONG_WINDOW - 1,
+        PULLBACK_WINDOW + PULLBACK_MEAN_WINDOW - 2,
     )
     return feature_matrix, feature_names, start_step
 

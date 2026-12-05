@@ -144,8 +144,9 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
 
     The observation vector concatenates exogenous stationary technical features
     precomputed from the price series (normalized rolling log-return window,
-    zero-centered Wilder RSI, zero-centered Bollinger Band %B, and short/long
-    SMA distances and spread) with endogenous portfolio features
+    zero-centered Wilder RSI, zero-centered Bollinger Band %B, short/long SMA
+    distances and spread, and causal regime metrics ``log_vr_5``,
+    ``drift_to_noise``, ``mean_pullback_20``) with endogenous portfolio features
     (``position``, ``unrealized_pnl``, ``rel_to_last_sell``,
     ``holding_steps_norm``).
     """

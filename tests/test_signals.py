@@ -37,6 +37,9 @@ def test_build_stationary_features_columns_and_warmup() -> None:
         "dist_sma10",
         "dist_sma50",
         "sma_cross_ratio",
+        "log_vr_5",
+        "drift_to_noise",
+        "mean_pullback_20",
     ]
     assert list(features.columns) == expected_cols
     assert len(features) == 150 - 60
@@ -76,7 +79,7 @@ def test_log_ret_window_one_produces_single_column() -> None:
         df, price_col="close", log_ret_window=1, zscore_window=60
     )
     assert features.columns[0] == "norm_log_ret"
-    assert len(features.columns) == 6
+    assert len(features.columns) == 9
 
 
 def test_rsi_wilder_smoothing_bounds_and_monotonic_trends() -> None:
@@ -177,6 +180,79 @@ def test_zero_volatility_constant_prices_stability() -> None:
     np.testing.assert_allclose(features["dist_sma10"].to_numpy(), 0.0, atol=1e-6)
     np.testing.assert_allclose(features["dist_sma50"].to_numpy(), 0.0, atol=1e-6)
     np.testing.assert_allclose(features["sma_cross_ratio"].to_numpy(), 0.0, atol=1e-6)
+    np.testing.assert_allclose(features["log_vr_5"].to_numpy(), 0.0, atol=1e-6)
+    np.testing.assert_allclose(features["drift_to_noise"].to_numpy(), 0.0, atol=1e-6)
+    np.testing.assert_allclose(features["mean_pullback_20"].to_numpy(), 0.0, atol=1e-6)
+
+
+def test_regime_detection_features_math_and_behavior() -> None:
+    """Verify exact math, bounds, and regime separation for the three regime features."""
+    df = _sample_price_df(n=140, seed=33)
+    w = 60
+    features = build_stationary_features(
+        df, price_col="close", log_ret_window=10, zscore_window=w
+    )
+    prices = df["close"].to_numpy(dtype=np.float64)
+    log_p = np.log(prices)
+
+    # Exact formula verification at t = 115
+    t = 115
+    r1_win = np.diff(log_p[t - w : t + 1])
+    r5_win = log_p[t - w + 5 : t + 1] - log_p[t - w : t - 4]
+    var_1 = float(np.var(r1_win, ddof=1))
+    var_5 = float(np.var(r5_win, ddof=1))
+    expected_log_vr_5 = float(
+        np.clip(np.log((var_5 + 5.0 * 1e-12) / (5.0 * (var_1 + 1e-12))), -1.0, 1.0)
+    )
+    expected_dtn = float(
+        np.clip(np.mean(r1_win) / (np.std(r1_win, ddof=1) + 1e-8), -1.0, 1.0)
+    )
+    pb_vals = []
+    for tau in range(t - 29, t + 1):
+        peak = float(np.max(prices[tau - 19 : tau + 1]))
+        pb_vals.append((peak - prices[tau]) / (peak + 1e-8))
+    expected_mean_pb = float(np.mean(pb_vals))
+
+    row = features.loc[df.index[t]]
+    assert row["log_vr_5"] == pytest.approx(expected_log_vr_5, abs=1e-12)
+    assert row["drift_to_noise"] == pytest.approx(expected_dtn, abs=1e-12)
+    assert row["mean_pullback_20"] == pytest.approx(expected_mean_pb, abs=1e-12)
+
+    assert np.all(features["log_vr_5"] >= -1.0) and np.all(features["log_vr_5"] <= 1.0)
+    assert np.all(features["drift_to_noise"] >= -1.0) and np.all(
+        features["drift_to_noise"] <= 1.0
+    )
+    assert np.all(features["mean_pullback_20"] >= 0.0) and np.all(
+        features["mean_pullback_20"] < 1.0
+    )
+
+    # Strongly oscillating series -> negative log_vr_5 and positive mean_pullback_20
+    idx = np.arange(120, dtype=np.float64)
+    osc_prices = 100.0 * np.exp(0.08 * np.sin(idx * np.pi / 3.0))
+    osc_feat = build_stationary_features(pd.DataFrame({"close": osc_prices}))
+    assert osc_feat["log_vr_5"].iloc[-1] < -0.5
+    assert osc_feat["mean_pullback_20"].iloc[-1] > 0.05
+
+    # Persistent momentum/trending series (accelerating drift) -> positive log_vr_5
+    trend_ret = np.linspace(0.001, 0.02, 120)
+    trend_prices = 100.0 * np.exp(np.cumsum(trend_ret))
+    trend_feat = build_stationary_features(pd.DataFrame({"close": trend_prices}))
+    assert trend_feat["log_vr_5"].iloc[-1] > 0.5
+    assert trend_feat["drift_to_noise"].iloc[-1] > 0.5
+    assert trend_feat["mean_pullback_20"].iloc[-1] == pytest.approx(0.0, abs=1e-12)
+
+    # Pure noiseless exponential trends -> drift_to_noise saturates at +/-1.0, finite log_vr_5
+    up_feat = build_stationary_features(
+        pd.DataFrame({"close": np.geomspace(100.0, 300.0, 100)})
+    )
+    down_feat = build_stationary_features(
+        pd.DataFrame({"close": np.geomspace(300.0, 100.0, 100)})
+    )
+    assert up_feat["drift_to_noise"].iloc[-1] == pytest.approx(1.0, abs=1e-12)
+    assert down_feat["drift_to_noise"].iloc[-1] == pytest.approx(-1.0, abs=1e-12)
+    assert up_feat["log_vr_5"].iloc[-1] == pytest.approx(0.0, abs=1e-6)
+    assert up_feat["mean_pullback_20"].iloc[-1] == pytest.approx(0.0, abs=1e-12)
+    assert down_feat["mean_pullback_20"].iloc[-1] > 0.10
 
 
 def test_strict_causality_no_lookahead_bias() -> None:
