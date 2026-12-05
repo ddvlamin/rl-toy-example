@@ -10,8 +10,8 @@ This document provides a comprehensive technical reference for [`CryptoTraderEnv
 
 ### Key Architectural Properties
 - **Stationary Observations**: Raw price levels are non-stationary and prone to distribution shifts across market regimes. The environment avoids raw price feeds; instead, the observation space consists strictly of normalized log returns, zero-centered oscillators, moving average distance ratios, and relative portfolio variables.
-- **Warmup Period**: Because technical indicators (e.g., 60-step Z-scores, 50-step SMAs, 20-step Bollinger Bands, 14-step RSI) require trailing lookback history, an episode starts at `start_step`:
-  $$\text{start\_step} = \max(W, 14, 20 - 1, 10 - 1, 50 - 1) = \max(W, 49)$$
+- **Warmup Period**: Because technical indicators (e.g., 60-step Z-scores/regime stats, 50-step SMAs, 20-step Bollinger Bands and 30-step mean of 20-step pullbacks, 14-step RSI) require trailing lookback history, an episode starts at `start_step`:
+  $$\text{start\_step} = \max(W, 14, 20 - 1, 10 - 1, 50 - 1, 20 + 30 - 2) = \max(W, 49)$$
   where $W$ is `zscore_window` (default: 60). Steps $0$ through $\text{start\_step} - 1$ are reserved for indicator warmup.
 - **Episode Duration**: An episode runs from `start_step` to the final available price index $N - 1$:
   $$\text{episode\_length} = N - \text{start\_step} - 1$$
@@ -87,19 +87,22 @@ When unmasked agents (or random agents) pass an invalid action (e.g., `Buy` when
 ## 3. State & Observation Space
 
 The observation space is a continuous vector:
-$$\mathcal{S} \subseteq \mathbb{R}^{d}, \quad d = k + 5 + 4$$
-where $k$ is `log_ret_window` (default: 10), yielding $d = 19$ features.
+$$\mathcal{S} \subseteq \mathbb{R}^{d}, \quad d = k + 8 + 4$$
+where $k$ is `log_ret_window` (default: 10), yielding $d = 22$ features.
 
 ```
-Observation Vector (19 dimensions)
+Observation Vector (22 dimensions)
 ┌───────────────────────────────────────────────┬─────────────────────────────┐
-│ 15 Exogenous Market Features                   │ 4 Endogenous State Features │
-│ [0 .. 9]   Standardized Log Return Lags (k=10)│ [15] position               │
-│ [10]       rsi_centered                       │ [16] unrealized_pnl         │
-│ [11]       bb_pct_b                           │ [17] rel_to_last_sell       │
-│ [12]       dist_sma10                         │ [18] holding_steps_norm     │
+│ 18 Exogenous Market Features                   │ 4 Endogenous State Features │
+│ [0 .. 9]   Standardized Log Return Lags (k=10)│ [18] position               │
+│ [10]       rsi_centered                       │ [19] unrealized_pnl         │
+│ [11]       bb_pct_b                           │ [20] rel_to_last_sell       │
+│ [12]       dist_sma10                         │ [21] holding_steps_norm     │
 │ [13]       dist_sma50                         │                             │
 │ [14]       sma_cross_ratio                    │                             │
+│ [15]       log_vr_5                           │                             │
+│ [16]       drift_to_noise                     │                             │
+│ [17]       mean_pullback_20                   │                             │
 └───────────────────────────────────────────────┴─────────────────────────────┘
 ```
 
@@ -122,10 +125,13 @@ Observation Vector (19 dimensions)
 | `12` | `dist_sma10` | Exogenous | Percentage diff | Fractional distance from price to 10-period SMA |
 | `13` | `dist_sma50` | Exogenous | Percentage diff | Fractional distance from price to 50-period SMA |
 | `14` | `sma_cross_ratio`| Exogenous | Percentage diff | Fractional distance from 10-period SMA to 50-period SMA |
-| `15` | `position` | Endogenous | $\{0.0, 1.0\}$ | $1.0$ if holding crypto ($H_t > 0$), else $0.0$ |
-| `16` | `unrealized_pnl` | Endogenous | Ratio | $(P_t - P_{\text{entry}}) / P_{\text{entry}}$ when holding, else $0.0$ |
-| `17` | `rel_to_last_sell`| Endogenous | Ratio | $(P_t - P_{\text{last\_sell}}) / P_{\text{last\_sell}}$ when past sell exists, else $0.0$ |
-| `18` | `holding_steps_norm`| Endogenous | $[0.0, 1.0]$ | Normalized duration in open position: $(t - t_{\text{entry}}) / T_{\text{max}}$ |
+| `15` | `log_vr_5` | Exogenous | $[-1.0, +1.0]$ | Clipped log 5-step Variance Ratio over trailing $W$-step window (`< 0` mean-reverting, `> 0` trending) |
+| `16` | `drift_to_noise` | Exogenous | $[-1.0, +1.0]$ | Clipped trailing $W$-step daily Sharpe ratio ($\mu_{W, t} / (\sigma_{W, t} + \epsilon)$) |
+| `17` | `mean_pullback_20` | Exogenous | $[0.0, 1.0)$ | Trailing 30-step mean of 20-period fractional pullback from rolling peak |
+| `18` | `position` | Endogenous | $\{0.0, 1.0\}$ | $1.0$ if holding crypto ($H_t > 0$), else $0.0$ |
+| `19` | `unrealized_pnl` | Endogenous | Ratio | $(P_t - P_{\text{entry}}) / P_{\text{entry}}$ when holding, else $0.0$ |
+| `20` | `rel_to_last_sell`| Endogenous | Ratio | $(P_t - P_{\text{last\_sell}}) / P_{\text{last\_sell}}$ when past sell exists, else $0.0$ |
+| `21` | `holding_steps_norm`| Endogenous | $[0.0, 1.0]$ | Normalized duration in open position: $(t - t_{\text{entry}}) / T_{\text{max}}$ |
 
 ---
 
@@ -192,7 +198,31 @@ Computed over 20 periods with 2 standard deviations ($K = 2$):
    - Positive indicates golden-cross / short-term trend above long-term trend.
    - Negative indicates death-cross / short-term trend below long-term trend.
 
-### 4.5 Endogenous Portfolio Metrics
+### 4.5 Causal Regime Detection Metrics
+
+Three stationary features summarize the trailing market regime so the policy can adapt between mean-reversion swing trading, regime trend-timing, and Buy-and-Hold (see [`docs/swing_vs_buy_and_hold.md`](swing_vs_buy_and_hold.md#5-adapting-screening-metrics-as-rl-environment-features)):
+
+1. **Clipped Log 5-Step Variance Ratio (`log_vr_5`)**:
+   Using the trailing $W$-step price window $P_{t-W}, \dots, P_t$ ($W =$ `zscore_window`, default $60$), compute the sample variance of the $W$ 1-step log returns $r_{1\text{d}}$ and the $W - 5 + 1$ overlapping 5-step log returns $r_{5\text{d}, \tau} = \ln(P_\tau) - \ln(P_{\tau - 5})$ with stabilization constant $\epsilon_{\text{vr}} = 10^{-12}$:
+   $$\text{VR}_{5, t} = \frac{\text{Var}(r_{5\text{d}}) + 5\epsilon_{\text{vr}}}{5\left(\text{Var}(r_{1\text{d}}) + \epsilon_{\text{vr}}\right)}$$
+   $$\text{log\_vr\_5}_t = \text{clip}\!\left(\ln(\text{VR}_{5, t}),\; -1.0,\; 1.0\right)$$
+   - Value $< 0$: Mean-reverting / oscillating regime (favors Buy-the-Dip).
+   - Value $\approx 0$: Random walk (including flat zero-volatility series where $\text{VR}_{5, t} = 1.0$).
+   - Value $> 0$: Persistent trending / momentum regime.
+
+2. **Trailing Drift-to-Noise Ratio (`drift_to_noise`)**:
+   Unannualized daily Sharpe ratio over the trailing $W$-step return window, clipped to $[-1.0, 1.0]$:
+   $$\text{drift\_to\_noise}_t = \text{clip}\!\left(\frac{\mu_{W, t}}{\sigma_{W, t} + \epsilon},\; -1.0,\; 1.0\right)$$
+   - Large positive values indicate a steady upward grind; values near $0$ indicate sideways channels; negative values indicate bear regimes.
+
+3. **Trailing Mean 20-Period Pullback (`mean_pullback_20`)**:
+   Computes the fractional pullback below the trailing 20-step rolling peak $M_{20, t} = \max_{i \in [0, 19]} P_{t-i}$:
+   $$\text{Pullback}_{20, t} = \frac{M_{20, t} - P_t}{M_{20, t} + \epsilon}$$
+   Then averages $\text{Pullback}_{20}$ over a trailing 30-step window (first valid at $t = 20 + 30 - 2 = 48 \le 49$, requiring no extra warmup):
+   $$\text{mean\_pullback\_20}_t = \frac{1}{30}\sum_{j=0}^{29} \text{Pullback}_{20, t-j} \in [0.0, 1.0)$$
+   Restores the absolute dip scale erased by Z-scoring so the agent can judge whether pullbacks exceed round-trip transaction costs ($2f$).
+
+### 4.6 Endogenous Portfolio Metrics
 
 Evaluated at every timestep $t$:
 1. **Position Flag**:
@@ -290,13 +320,15 @@ The dictionary returned in `step(...)` provides diagnostics and evaluation metri
 
 ```python
 info = {
-    "is_success": bool(current_portfolio_value > self.initial_balance),
+    "is_success": bool(self.success_fn(self)),
     "portfolio_value": current_portfolio_value,
+    "baseline_value": baseline_value,
     "balance": self.balance,
     "crypto_holdings": self.crypto_holdings,
     "current_price": current_price,
     "entry_price": self.entry_price,
     "step": self.current_step,
+    "scenario": self.current_scenario,
 }
 ```
 
@@ -305,12 +337,14 @@ info = {
 1. **Portfolio Value (`portfolio_value`)**:
    Mark-to-market valuation of total assets:
    $$V_t = B_t + H_t \cdot P_t$$
-2. **Success Indicator (`is_success`)**:
-   Boolean flag indicating whether mark-to-market portfolio value strictly exceeds initial balance:
-   $$\text{is\_success}_t = \mathbb{I}(V_t > V_0)$$
-3. **Net Profit and Loss (PnL)**:
+2. **Buy-and-Hold Baseline Value (`baseline_value`)**:
+   Fee-adjusted Buy-and-Hold valuation starting from the first tradable step (`start_step`):
+   $$V_{\text{baseline}, t} = V_0 (1 - f) \frac{P_t}{P_{\text{start\_step}}}$$
+3. **Success Indicator (`is_success`)**:
+   Evaluated by the pluggable `success_fn` callable (defaults to `success_vs_buy_and_hold`, i.e., $\mathbb{I}(V_t > V_{\text{baseline}, t})$; alternatives include `success_vs_gross_buy_and_hold` and `success_vs_initial_balance`).
+4. **Net Profit and Loss (PnL)**:
    $$\text{PnL}_t = V_t - V_0$$
-4. **Episode Step Log Metrics**:
+5. **Episode Step Log Metrics**:
    When training with [`EpisodeLogger`](file:///workspace/src/trader/callbacks.py#L17), each step records to `episode_steps_log.tsv`:
    - `episode`: Zero-indexed episode count.
    - `step`: Environment timestep index.
@@ -324,17 +358,21 @@ info = {
 
 ## 7. Configuration Parameters Reference
 
-Parameters accepted by [`CryptoTraderEnv.__init__`](file:///workspace/src/trader/environment.py#L47):
+Parameters accepted by [`CryptoTraderEnv.__init__`](file:///workspace/src/trader/environment.py#L151):
 
 | Parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `crypto_prices` | `Sequence[float] \| np.ndarray` | *(Required)* | 1D sequence of strictly positive, finite prices. |
+| `crypto_prices` | `Sequence[float] \| np.ndarray \| None` | `None` | 1D sequence of strictly positive, finite prices. When `None`, regenerates a stochastic GBM series on every `reset()`. |
 | `initial_balance` | `float` | `1000.0` | Initial fiat balance $V_0$ ($> 0$). |
 | `transaction_fee_percent` | `float` | `0.01` | Proportional fee per trade in $[0, 1)$. |
 | `log_ret_window` | `int` | `10` | Lookback horizon $k$ for rolling log-return lag features. |
-| `zscore_window` | `int` | `60` | Trailing estimation window $W$ ($W \ge k$) for log-return Z-score. |
+| `zscore_window` | `int` | `60` | Trailing estimation window $W$ ($W \ge k$) for log-return Z-score, `log_vr_5`, and `drift_to_noise`. |
 | `max_holding_steps` | `int \| None` | `None` | Horizon $T_{\text{max}}$ for `holding_steps_norm`. Defaults to `episode_length`. |
 | `target_profit` | `float` | `0.0` | Net return threshold below which `below_target_penalty` is deducted on exit. |
 | `below_target_penalty` | `float` | `0.0` | Penalty deducted from exit reward if net return $< \text{target\_profit}$. |
 | `holding_penalty` | `float` | `0.0001` | Step penalty incurred while maintaining an open crypto position. |
 | `buy_above_last_sell_penalty` | `float` | `0.01` | Penalty applied when buying at a price higher than the previous sell. |
+| `gbm_kwargs` | `dict[str, Any] \| None` | `None` | Keyword arguments passed to `generate_gbm_regimes` when `crypto_prices=None` and `gbm_scenarios=None`. |
+| `gbm_scenarios` | `Sequence[str] \| None` | `None` | Optional subset of `GBM_SCENARIOS` keys (`range_bound`, `high_beta_pullbacks`, `boom_and_bust`, `steady_grind`) sampled uniformly on every `reset()` when `crypto_prices=None`. |
+| `reward_fn` | `RewardFn` | `reward_realized_trade` | Pluggable step reward callable (`reward_realized_trade`, `reward_step_excess_return`, `reward_hybrid_terminal_excess`, `reward_baseline_delta`, `reward_vs_baseline_ratio`). |
+| `success_fn` | `SuccessFn` | `success_vs_buy_and_hold` | Pluggable success callable (`success_vs_buy_and_hold`, `success_vs_gross_buy_and_hold`, `success_vs_initial_balance`). |

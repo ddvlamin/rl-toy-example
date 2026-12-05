@@ -190,3 +190,22 @@ $$\rho(h, \ell) = \text{corr}\left(r_{k,\,h},\; r_{k-\ell,\,h}\right)$$
 | $\text{VR} < 0.85$, $\rho < -0.08$, $\text{PF} > 5\times$ | $\text{VR} \ge 0.95$, $\mu/\sigma > 0.04$ | **High-Beta Uptrend + Deep Pullbacks** (Scenario B) | **Buy-the-Dip inside Macro Trend** |
 | $\text{VR} \ge 1.0$, $\rho \ge 0$ | $\text{VR} > 1.05$, rolling $\mu/\sigma$ flips sign | **Boom-and-Bust Regimes** (Scenario C) | **Regime / SMA Trend-Timing** |
 | $\text{VR} \approx 1.0$, $\text{PF} < 3\times$ (or low $\sigma$) | $\text{VR} \approx 1.0$, consistent $\mu/\sigma > 0.07$ | **Steady Low-Vol Bull Grind** (Scenario D) | **Passive Buy-and-Hold** |
+
+---
+
+## 5. Adapting Screening Metrics as RL Environment Features
+
+While the multi-horizon diagnostics in Section 4 are ideal for offline market screening, feeding 15+ multi-lag rolling features directly into an on-policy PPO agent hurts learning due to:
+1. **Short-window estimation noise:** Inside a 60-day warmup window, non-overlapping 5-day return autocorrelation has only 12 samples (standard error $\approx \pm 0.29$), and long-horizon metrics like $\text{VR}(60)$ require hundreds of bars of warmup.
+2. **Feature bloat & collinearity:** Multi-lag variance ratios and autocorrelations measure the same cross-day covariance structure and inflate observation dimensionality.
+3. **Unbounded scales (no `VecNormalize`):** Because `CryptoTraderEnv` supplies stationary, pre-scaled observations directly to the MLP without `VecNormalize`, features must be finite, scale-invariant, and well-bounded near `0.0`.
+
+To give the agent regime awareness without increasing the 60-day warmup period, the four screening concepts are condensed into **three compact, strictly causal exogenous features** in [`src/trader/signals.py`](../src/trader/signals.py):
+
+| Feature | Formula (Causal Trailing Window) | Scale & Zero Point | Purpose |
+| :--- | :--- | :--- | :--- |
+| **`log_vr_5`** | $\text{clip}\!\left(\ln\!\dfrac{\text{Var}_{W}(r_{5\text{d}}) + 5\epsilon_{\text{vr}}}{5(\text{Var}_{W}(r_{1\text{d}}) + \epsilon_{\text{vr}})},\; -1,\; 1\right)$ | $[-1.0, +1.0]$; `0.0` = random walk, `< 0` = mean-reverting, `> 0` = trending | Captures both Variance Ratio and multi-day return autocorrelation in a single lower-variance log-centered statistic. |
+| **`drift_to_noise`** | $\text{clip}\!\left(\dfrac{\mu_{W}(r_{1\text{d}})}{\sigma_{W}(r_{1\text{d}}) + \epsilon},\; -1,\; 1\right)$ | $[-1.0, +1.0]$ (typically $[-0.3, +0.3]$); zero-centered | Identifies steady uptrends, sideways channels, and bear regimes over the trailing $W$ steps (default $W = 60$). |
+| **`mean_pullback_20`** | Trailing 30-step mean of $\text{Pullback}_t(20) = \dfrac{\max_{i \in [0,19]} P_{t-i} - P_t}{\max_{i \in [0,19]} P_{t-i} + \epsilon}$ | $[0.0, 1.0)$ (typically $0.01\text{–}0.10$) | Restores the absolute dip magnitude erased by Z-scoring so the agent can judge whether pullbacks clear transaction fees. |
+
+When [`CryptoTraderEnv`](../src/trader/environment.py#L138) is trained across all four scenarios (sampling `range_bound`, `high_beta_pullbacks`, `boom_and_bust`, and `steady_grind` on `reset()`), these three features let a single policy dynamically switch between **Mean-Reversion Swing**, **Regime Trend-Timing**, and **Buy-and-Hold**.
