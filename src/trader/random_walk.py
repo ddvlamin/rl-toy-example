@@ -4,9 +4,45 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 import pandas as pd
+
+GBM_SCENARIOS: dict[str, dict[str, Any]] = {
+    "range_bound": {
+        "regime_lengths": (100, 80, 90, 85),
+        "regime_drifts": (0.0002, -0.0002, 0.0003, -0.0001),
+        "volatility": 0.004,
+        "ou_theta": 0.20,
+        "ou_sigma": 0.015,
+        "initial_price": 100.0,
+    },
+    "high_beta_pullbacks": {
+        "regime_lengths": (100, 80, 90, 85),
+        "regime_drifts": (0.0012, 0.0005, 0.0015, 0.0008),
+        "volatility": 0.008,
+        "ou_theta": 0.18,
+        "ou_sigma": 0.018,
+        "initial_price": 100.0,
+    },
+    "boom_and_bust": {
+        "regime_lengths": (100, 80, 90, 85),
+        "regime_drifts": (0.0025, -0.0005, -0.0030, 0.0025),
+        "volatility": 0.010,
+        "ou_theta": 0.15,
+        "ou_sigma": 0.010,
+        "initial_price": 100.0,
+    },
+    "steady_grind": {
+        "regime_lengths": (100, 80, 90, 85),
+        "regime_drifts": (0.0012, -0.0004, 0.0013, 0.0002),
+        "volatility": 0.0065,
+        "ou_theta": 0.15,
+        "ou_sigma": 0.0040,
+        "initial_price": 100.0,
+    },
+}
 
 
 def _validate_gbm_params(
@@ -104,3 +140,40 @@ def generate_gbm_regimes(
     prices = initial_price * np.exp(log_price_trend + ou_cycle)
     timestamps = pd.date_range(start="2023-01-01", periods=total_steps, freq="D")
     return pd.DataFrame({"timestamp": timestamps, "close_eur": prices})
+
+
+def sample_gbm_scenario(
+    scenarios: Sequence[str] | None = None,
+    seed: int | np.random.Generator | None = None,
+) -> tuple[str, pd.DataFrame]:
+    """Uniformly sample one preset market scenario and generate its GBM series.
+
+    Args:
+        scenarios: Optional sequence of scenario keys from ``GBM_SCENARIOS``.
+            Defaults to all four canonical scenarios.
+        seed: Optional integer seed or NumPy Generator for reproducibility.
+
+    Returns:
+        Tuple ``(scenario_name, price_df)`` where ``price_df`` has columns
+        ``'timestamp'`` and ``'close_eur'``.
+
+    Raises:
+        ValueError: If ``scenarios`` is empty or contains unknown scenario names.
+    """
+    if scenarios is None:
+        scenario_names: tuple[str, ...] = tuple(GBM_SCENARIOS.keys())
+    else:
+        scenario_names = tuple(scenarios)
+        if not scenario_names:
+            raise ValueError("scenarios must be non-empty.")
+        unknown = [name for name in scenario_names if name not in GBM_SCENARIOS]
+        if unknown:
+            raise ValueError(
+                f"Unknown GBM scenario(s): {unknown}. "
+                f"Valid options: {sorted(GBM_SCENARIOS)}."
+            )
+
+    rng = seed if isinstance(seed, np.random.Generator) else np.random.default_rng(seed)
+    chosen = scenario_names[int(rng.integers(0, len(scenario_names)))]
+    price_df = generate_gbm_regimes(**GBM_SCENARIOS[chosen], seed=rng)
+    return chosen, price_df

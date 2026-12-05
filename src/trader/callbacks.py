@@ -131,13 +131,18 @@ class EpisodeSummaryCallback(BaseCallback):
             current_price = float(info.get("current_price", 0.0))
             raw_entry = info.get("entry_price")
             entry_price = 0.0 if raw_entry is None else float(raw_entry)
+            scenario = info.get("scenario")
 
             if self.verbose > 0 and episode is not None:
+                scenario_prefix = (
+                    f"scenario={scenario} | " if scenario is not None else ""
+                )
                 logger.info(
-                    "Episode End (t=%d) | len=%s | rew=%s | value=%.2f | "
+                    "Episode End (t=%d) | %slen=%s | rew=%s | value=%.2f | "
                     "baseline=%.2f | PnL=%.2f | balance=%.2f | holdings=%.6f | "
                     "price=%.2f | entry_price=%.2f",
                     self.num_timesteps,
+                    scenario_prefix,
                     episode["l"],
                     episode["r"],
                     final_asset_value,

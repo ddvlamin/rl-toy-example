@@ -21,6 +21,7 @@ from trader.environment import (
     reward_baseline_delta,
     reward_step_excess_return,
 )
+from trader.random_walk import GBM_SCENARIOS
 
 logger = logging.getLogger(__name__)
 
@@ -33,15 +34,11 @@ def main() -> None:
 
     sb3_logger = configure(str(log_dir), ["stdout", "csv"])
 
-    logger.info("Initializing dynamic GBM regime trading environment.")
-    gbm_kwargs = {
-        "regime_lengths": (100, 80, 90, 85),
-        "regime_drifts": (0.0012, -0.0004, 0.0013, 0.0002),
-        "volatility": 0.0065,
-        "ou_theta": 0.15,
-        "ou_sigma": 0.0040,
-        "initial_price": 100.0,
-    }
+    scenarios = tuple(GBM_SCENARIOS.keys())
+    logger.info(
+        "Initializing multi-scenario GBM trading environment across %s.",
+        list(scenarios),
+    )
     # Available reward_fn: reward_realized_trade, reward_step_excess_return,
     # reward_hybrid_terminal_excess, reward_baseline_delta, reward_vs_baseline_ratio
     # Available success_fn: success_vs_buy_and_hold, success_vs_gross_buy_and_hold,
@@ -54,14 +51,14 @@ def main() -> None:
         buy_above_last_sell_penalty=0.01,
         target_profit=0.05,
         below_target_penalty=0.02,
-        gbm_kwargs=gbm_kwargs,
+        gbm_scenarios=scenarios,
         reward_fn=reward_hybrid_terminal_excess,
         success_fn=success_vs_buy_and_hold,
     )
     episode_length = base_env.episode_length
 
     monitored_env: Monitor[np.ndarray, int] = Monitor(
-        base_env, str(log_dir), info_keywords=("is_success",)
+        base_env, str(log_dir), info_keywords=("is_success", "scenario")
     )
     env = DummyVecEnv([lambda: monitored_env])
 

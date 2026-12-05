@@ -16,40 +16,31 @@ from trader.environment import (
     reward_hybrid_terminal_excess,
     success_vs_buy_and_hold,
 )
+from trader.random_walk import GBM_SCENARIOS
 
 logger = logging.getLogger(__name__)
 
 
-def main() -> None:
-    """Evaluate a saved MaskablePPO policy over one full episode."""
-    logging.basicConfig(level=logging.INFO)
+def evaluate_scenario(model: MaskablePPO, scenario_name: str) -> dict[str, Any]:
+    """Run one deterministic evaluation episode for a single GBM scenario.
 
-    logger.info("Initializing dynamic GBM regime evaluation environment.")
-    gbm_kwargs = {
-        "regime_lengths": (100, 80, 90, 85),
-        "regime_drifts": (0.0012, -0.0004, 0.0013, 0.0002),
-        "volatility": 0.0065,
-        "ou_theta": 0.15,
-        "ou_sigma": 0.0040,
-        "initial_price": 100.0,
-    }
-    # Available reward_fn: reward_realized_trade, reward_step_excess_return,
-    # reward_hybrid_terminal_excess, reward_baseline_delta, reward_vs_baseline_ratio
-    # Available success_fn: success_vs_buy_and_hold, success_vs_gross_buy_and_hold,
-    # success_vs_initial_balance
+    Args:
+        model: Loaded MaskablePPO policy to evaluate.
+        scenario_name: Preset scenario key from ``GBM_SCENARIOS``.
+
+    Returns:
+        Terminal step ``info`` dictionary from the completed episode.
+    """
     base_env = CryptoTraderEnv(
         initial_balance=1000.0,
         transaction_fee_percent=0.001,
         log_ret_window=10,
         zscore_window=60,
-        gbm_kwargs=gbm_kwargs,
+        gbm_scenarios=(scenario_name,),
         reward_fn=reward_hybrid_terminal_excess,
         success_fn=success_vs_buy_and_hold,
     )
-
     eval_env = DummyVecEnv([lambda: base_env])
-
-    model = MaskablePPO.load("maskable_ppo_crypto_trader", env=eval_env)
 
     obs = eval_env.reset()
     done = False
@@ -68,18 +59,38 @@ def main() -> None:
         obs_dict = dict(
             zip(base_env.feature_names, (float(val) for val in obs_vec), strict=True)
         )
-        logger.info("Action: %s | Obs: %s", action_enum.name, obs_dict)
+        logger.debug(
+            "[%s] Action: %s | Obs: %s", scenario_name, action_enum.name, obs_dict
+        )
 
     logger.info(
-        "Evaluation finished | Step: %s | Balance: %.2f | Holdings: %.6f | "
-        "Price: %.2f | Final Portfolio Value: %.2f",
+        "Evaluation finished | Scenario: %s | Step: %s | Balance: %.2f | "
+        "Holdings: %.6f | Price: %.2f | Final Portfolio Value: %.2f | "
+        "Buy & Hold Baseline: %.2f | Beat B&H: %s",
+        scenario_name,
         terminal_info.get("step"),
         float(terminal_info.get("balance", 0.0)),
         float(terminal_info.get("crypto_holdings", 0.0)),
         float(terminal_info.get("current_price", 0.0)),
         float(terminal_info.get("portfolio_value", 0.0)),
+        float(terminal_info.get("baseline_value", 0.0)),
+        bool(terminal_info.get("is_success", False)),
     )
     eval_env.close()
+    return terminal_info
+
+
+def main() -> None:
+    """Evaluate a saved MaskablePPO policy across all four GBM market scenarios."""
+    logging.basicConfig(level=logging.INFO)
+
+    logger.info(
+        "Evaluating saved MaskablePPO policy across GBM scenarios: %s.",
+        list(GBM_SCENARIOS),
+    )
+    model = MaskablePPO.load("maskable_ppo_crypto_trader")
+    for scenario_name in GBM_SCENARIOS:
+        evaluate_scenario(model, scenario_name)
 
 
 if __name__ == "__main__":

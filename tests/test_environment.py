@@ -32,7 +32,11 @@ from trader.environment import (
     success_vs_gross_buy_and_hold,
     success_vs_initial_balance,
 )
-from trader.random_walk import generate_gbm_regimes
+from trader.random_walk import (
+    GBM_SCENARIOS,
+    generate_gbm_regimes,
+    sample_gbm_scenario,
+)
 from trader.signals import build_stationary_features
 
 
@@ -457,6 +461,115 @@ def test_env_reset_generates_new_gbm_series_each_time() -> None:
     obs3, _ = env.reset(seed=101)
     np.testing.assert_allclose(prices1, env.crypto_prices)
     np.testing.assert_allclose(obs1, obs3)
+
+
+def test_sample_gbm_scenario_and_presets() -> None:
+    """Verify canonical GBM_SCENARIOS presets, uniform sampling, and validation."""
+    expected_scenarios = {
+        "range_bound",
+        "high_beta_pullbacks",
+        "boom_and_bust",
+        "steady_grind",
+    }
+    assert set(GBM_SCENARIOS.keys()) == expected_scenarios
+
+    for name in expected_scenarios:
+        chosen, df = sample_gbm_scenario(scenarios=(name,), seed=12)
+        assert chosen == name
+        assert len(df) == 355
+        prices = df["close_eur"].to_numpy()
+        assert np.all(np.isfinite(prices))
+        assert np.all(prices > 0.0)
+
+    chosen_a, df_a = sample_gbm_scenario(seed=42)
+    chosen_b, df_b = sample_gbm_scenario(seed=42)
+    assert chosen_a == chosen_b
+    np.testing.assert_allclose(
+        df_a["close_eur"].to_numpy(), df_b["close_eur"].to_numpy()
+    )
+
+    rng = np.random.default_rng(0)
+    seen = {sample_gbm_scenario(seed=rng)[0] for _ in range(40)}
+    assert seen == expected_scenarios
+
+    with pytest.raises(ValueError, match="non-empty"):
+        sample_gbm_scenario(scenarios=())
+    with pytest.raises(ValueError, match="Unknown GBM scenario"):
+        sample_gbm_scenario(scenarios=("not_a_scenario",))
+
+
+def test_env_multi_scenario_sampling_and_callbacks(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify CryptoTraderEnv samples scenarios on reset() and exposes info['scenario']."""
+    all_scenarios = tuple(GBM_SCENARIOS.keys())
+    env = CryptoTraderEnv(
+        initial_balance=1000.0,
+        log_ret_window=10,
+        zscore_window=60,
+        gbm_scenarios=all_scenarios,
+    )
+    check_env(env, skip_render_check=True)
+    assert env.current_scenario in GBM_SCENARIOS
+
+    obs1, reset_info1 = env.reset(seed=7)
+    scenario1 = env.current_scenario
+    prices1 = env.crypto_prices.copy()
+    assert reset_info1["scenario"] == scenario1
+    _, _, _, _, step_info = env.step(int(Actions.Hold))
+    assert step_info["scenario"] == scenario1
+
+    obs1_repeat, reset_info1_repeat = env.reset(seed=7)
+    assert env.current_scenario == scenario1
+    assert reset_info1_repeat["scenario"] == scenario1
+    np.testing.assert_allclose(prices1, env.crypto_prices)
+    np.testing.assert_allclose(obs1, obs1_repeat)
+
+    seen_scenarios: set[str | None] = set()
+    for _ in range(40):
+        env.reset()
+        seen_scenarios.add(env.current_scenario)
+    assert seen_scenarios == set(GBM_SCENARIOS.keys())
+
+    with pytest.raises(ValueError, match="non-empty"):
+        CryptoTraderEnv(gbm_scenarios=())
+    with pytest.raises(ValueError, match="Unknown GBM scenario"):
+        CryptoTraderEnv(gbm_scenarios=("unknown_regime",))
+
+    monitored: Monitor[np.ndarray, int] = Monitor(
+        CryptoTraderEnv(
+            initial_balance=1000.0,
+            gbm_scenarios=("boom_and_bust",),
+        ),
+        str(tmp_path),
+        info_keywords=("is_success", "scenario"),
+    )
+    vec_env = DummyVecEnv([lambda: monitored])
+    model = MaskablePPO(
+        "MlpPolicy",
+        vec_env,
+        policy_kwargs={"net_arch": [16, 16]},
+        n_steps=64,
+        batch_size=32,
+        n_epochs=1,
+        seed=1,
+        verbose=0,
+    )
+    with caplog.at_level(logging.INFO, logger="trader.callbacks"):
+        model.learn(
+            total_timesteps=320,
+            callback=CallbackList(
+                [
+                    EpisodeSummaryCallback(verbose=1),
+                    StopTrainingOnEpisodeCount(max_episodes=1, verbose=0),
+                ]
+            ),
+        )
+    summary_msgs = [r.message for r in caplog.records if "Episode End" in r.message]
+    assert len(summary_msgs) == 1
+    assert "scenario=boom_and_bust" in summary_msgs[0]
+    monitor_df = pd.read_csv(tmp_path / "monitor.csv", skiprows=1)
+    assert list(monitor_df["scenario"]) == ["boom_and_bust"]
 
 
 def test_custom_success_functions_and_baseline_value() -> None:

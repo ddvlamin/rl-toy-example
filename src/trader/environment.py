@@ -11,7 +11,11 @@ from typing import Any, ClassVar
 import gymnasium as gym
 import numpy as np
 
-from trader.random_walk import generate_gbm_regimes
+from trader.random_walk import (
+    GBM_SCENARIOS,
+    generate_gbm_regimes,
+    sample_gbm_scenario,
+)
 from trader.signals import compute_stationary_price_features
 
 logger = logging.getLogger(__name__)
@@ -162,6 +166,7 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
         holding_penalty: float = 0.0001,
         buy_above_last_sell_penalty: float = 0.01,
         gbm_kwargs: dict[str, Any] | None = None,
+        gbm_scenarios: Sequence[str] | None = None,
         reward_fn: RewardFn = reward_realized_trade,
         success_fn: SuccessFn = success_vs_buy_and_hold,
     ) -> None:
@@ -187,7 +192,11 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
             buy_above_last_sell_penalty: Non-negative shaping penalty subtracted
                 when buying at ``P_t > P_last_sell``.
             gbm_kwargs: Optional keyword arguments forwarded to
-                ``generate_gbm_regimes`` when ``crypto_prices`` is ``None``.
+                ``generate_gbm_regimes`` when ``crypto_prices`` is ``None`` and
+                ``gbm_scenarios`` is ``None``.
+            gbm_scenarios: Optional sequence of preset names from
+                ``GBM_SCENARIOS`` sampled uniformly on initialization and on
+                every ``reset()`` when ``crypto_prices`` is ``None``.
             reward_fn: Callable computing scalar step reward. Defaults to
                 ``reward_realized_trade``.
             success_fn: Callable evaluating ``info["is_success"]``. Defaults to
@@ -222,6 +231,20 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
         self.gbm_kwargs: dict[str, Any] = (
             dict(gbm_kwargs) if gbm_kwargs is not None else {}
         )
+        if gbm_scenarios is not None:
+            scenario_tuple = tuple(gbm_scenarios)
+            if not scenario_tuple:
+                raise ValueError("gbm_scenarios must be non-empty.")
+            unknown = [name for name in scenario_tuple if name not in GBM_SCENARIOS]
+            if unknown:
+                raise ValueError(
+                    f"Unknown GBM scenario(s): {unknown}. "
+                    f"Valid options: {sorted(GBM_SCENARIOS)}."
+                )
+            self.gbm_scenarios: tuple[str, ...] | None = scenario_tuple
+        else:
+            self.gbm_scenarios = None
+        self.current_scenario: str | None = None
         self._configured_max_holding_steps: int | None = max_holding_steps
         self.reward_fn: RewardFn = reward_fn
         self.success_fn: SuccessFn = success_fn
@@ -234,9 +257,9 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
         self.feature_names: list[str]
 
         if crypto_prices is None:
-            initial_prices: Sequence[float] | np.ndarray = generate_gbm_regimes(
-                **self.gbm_kwargs
-            )["close_eur"].to_numpy(dtype=np.float64)
+            initial_prices: Sequence[float] | np.ndarray = (
+                self._generate_dynamic_prices()
+            )
         else:
             initial_prices = crypto_prices
         self._set_price_series(initial_prices)
@@ -256,6 +279,23 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
         self.entry_price: float | None = None
         self.entry_step: int | None = None
         self.last_sell_price: float | None = None
+
+    def _generate_dynamic_prices(
+        self, seed: int | np.random.Generator | None = None
+    ) -> np.ndarray:
+        """Generate a dynamic GBM price trajectory from scenarios or gbm_kwargs."""
+        if self.gbm_scenarios is not None:
+            scenario_name, gbm_df = sample_gbm_scenario(self.gbm_scenarios, seed=seed)
+            self.current_scenario = scenario_name
+        else:
+            self.current_scenario = None
+            kwargs = (
+                {**self.gbm_kwargs, "seed": seed}
+                if seed is not None
+                else self.gbm_kwargs
+            )
+            gbm_df = generate_gbm_regimes(**kwargs)
+        return gbm_df["close_eur"].to_numpy(dtype=np.float64)
 
     def _set_price_series(self, crypto_prices: Sequence[float] | np.ndarray) -> None:
         """Precompute stationary price features and episode bounds for a price series."""
@@ -357,15 +397,19 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
         """
         super().reset(seed=seed)
         if self._use_dynamic_gbm:
-            gbm_df = generate_gbm_regimes(**{**self.gbm_kwargs, "seed": self.np_random})
-            self._set_price_series(gbm_df["close_eur"].to_numpy(dtype=np.float64))
+            self._set_price_series(self._generate_dynamic_prices(seed=self.np_random))
         self.balance = self.initial_balance
         self.crypto_holdings = 0.0
         self.current_step = self.start_step
         self.entry_price = None
         self.entry_step = None
         self.last_sell_price = None
-        return self._get_observation(), {}
+        reset_info: dict[str, Any] = (
+            {"scenario": self.current_scenario}
+            if self.current_scenario is not None
+            else {}
+        )
+        return self._get_observation(), reset_info
 
     def step(
         self, action: int | np.integer
@@ -410,6 +454,7 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
             "current_price": current_price,
             "entry_price": self.entry_price,
             "step": self.current_step,
+            "scenario": self.current_scenario,
         }
         return obs, reward, terminated, False, info
 
