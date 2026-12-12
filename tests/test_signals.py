@@ -42,6 +42,12 @@ def test_build_stationary_features_columns_and_warmup() -> None:
         "mean_pullback_20",
         "log_vr_5_20",
         "drift_to_noise_20",
+        "roll_std_20",
+        "roll_std",
+        "exp_std",
+        "autocorr_1",
+        "exp_autocorr_1",
+        "exp_log_vr_5",
     ]
     assert list(features.columns) == expected_cols
     assert len(features) == 150 - 60
@@ -81,7 +87,7 @@ def test_log_ret_window_one_produces_single_column() -> None:
         df, price_col="close", log_ret_window=1, zscore_window=60
     )
     assert features.columns[0] == "norm_log_ret"
-    assert len(features.columns) == 11
+    assert len(features.columns) == 17
 
 
 def test_rsi_wilder_smoothing_bounds_and_monotonic_trends() -> None:
@@ -189,6 +195,12 @@ def test_zero_volatility_constant_prices_stability() -> None:
     np.testing.assert_allclose(
         features["drift_to_noise_20"].to_numpy(), 0.0, atol=1e-6
     )
+    np.testing.assert_allclose(features["roll_std_20"].to_numpy(), 0.0, atol=1e-6)
+    np.testing.assert_allclose(features["roll_std"].to_numpy(), 0.0, atol=1e-6)
+    np.testing.assert_allclose(features["exp_std"].to_numpy(), 0.0, atol=1e-6)
+    np.testing.assert_allclose(features["autocorr_1"].to_numpy(), 0.0, atol=1e-6)
+    np.testing.assert_allclose(features["exp_autocorr_1"].to_numpy(), 0.0, atol=1e-6)
+    np.testing.assert_allclose(features["exp_log_vr_5"].to_numpy(), 0.0, atol=1e-6)
 
 
 def test_regime_detection_features_math_and_behavior() -> None:
@@ -234,6 +246,23 @@ def test_regime_detection_features_math_and_behavior() -> None:
     expected_dtn_20 = float(
         np.clip(np.mean(r1_fast) / (np.std(r1_fast, ddof=1) + 1e-8), -1.0, 1.0)
     )
+    r1_all = np.diff(log_p[: t + 1])
+    r5_all = log_p[5 : t + 1] - log_p[: t + 1 - 5]
+    expected_roll_std_20 = float(np.std(r1_fast, ddof=1))
+    expected_roll_std = float(np.std(r1_win, ddof=1))
+    expected_exp_std = float(np.std(r1_all, ddof=1))
+    expected_ac_1 = float(np.corrcoef(r1_win[:-1], r1_win[1:])[0, 1])
+    expected_exp_ac_1 = float(np.corrcoef(r1_all[:-1], r1_all[1:])[0, 1])
+    expected_exp_vr = float(
+        np.clip(
+            np.log(
+                (float(np.var(r5_all, ddof=1)) + 5.0 * 1e-12)
+                / (5.0 * (float(np.var(r1_all, ddof=1)) + 1e-12))
+            ),
+            -1.0,
+            1.0,
+        )
+    )
 
     row = features.loc[df.index[t]]
     assert row["log_vr_5"] == pytest.approx(expected_log_vr_5, abs=1e-12)
@@ -241,6 +270,12 @@ def test_regime_detection_features_math_and_behavior() -> None:
     assert row["mean_pullback_20"] == pytest.approx(expected_mean_pb, abs=1e-12)
     assert row["log_vr_5_20"] == pytest.approx(expected_log_vr_5_20, abs=1e-12)
     assert row["drift_to_noise_20"] == pytest.approx(expected_dtn_20, abs=1e-12)
+    assert row["roll_std_20"] == pytest.approx(expected_roll_std_20, abs=1e-12)
+    assert row["roll_std"] == pytest.approx(expected_roll_std, abs=1e-12)
+    assert row["exp_std"] == pytest.approx(expected_exp_std, abs=1e-12)
+    assert row["autocorr_1"] == pytest.approx(expected_ac_1, abs=1e-9)
+    assert row["exp_autocorr_1"] == pytest.approx(expected_exp_ac_1, abs=1e-9)
+    assert row["exp_log_vr_5"] == pytest.approx(expected_exp_vr, abs=1e-12)
 
     assert np.all(features["log_vr_5"] >= -1.0) and np.all(features["log_vr_5"] <= 1.0)
     assert np.all(features["drift_to_noise"] >= -1.0) and np.all(
@@ -254,6 +289,18 @@ def test_regime_detection_features_math_and_behavior() -> None:
     )
     assert np.all(features["drift_to_noise_20"] >= -1.0) and np.all(
         features["drift_to_noise_20"] <= 1.0
+    )
+    assert np.all(features["roll_std_20"] >= 0.0)
+    assert np.all(features["roll_std"] >= 0.0)
+    assert np.all(features["exp_std"] >= 0.0)
+    assert np.all(features["autocorr_1"] >= -1.0) and np.all(
+        features["autocorr_1"] <= 1.0
+    )
+    assert np.all(features["exp_autocorr_1"] >= -1.0) and np.all(
+        features["exp_autocorr_1"] <= 1.0
+    )
+    assert np.all(features["exp_log_vr_5"] >= -1.0) and np.all(
+        features["exp_log_vr_5"] <= 1.0
     )
 
     # Trend reversal: after 90 bull steps + 15 bear steps, 20-step drift flips negative
