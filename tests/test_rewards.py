@@ -6,6 +6,8 @@ import math
 
 import numpy as np
 import pytest
+from sb3_contrib import MaskablePPO
+from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
 
 from trader.environment import Actions, CryptoTraderEnv
 from trader.rewards import (
@@ -80,3 +82,39 @@ def test_reward_step_excess_log_return_step_semantics_and_telescoping() -> None:
         132.0 / 100.0
     )
     assert total_reward == pytest.approx(expected_total, abs=1e-12)
+
+
+def test_maskable_ppo_with_vec_normalize_reward_only() -> None:
+    """Verify MaskablePPO trains cleanly with reward-only VecNormalize and gamma=0.995."""
+    prices = np.linspace(95.0, 110.0, 90)
+    base_env = CryptoTraderEnv(
+        initial_balance=1000.0,
+        crypto_prices=prices,
+        transaction_fee_percent=0.005,
+        target_profit=0.0,
+        below_target_penalty=0.0,
+        buy_above_last_sell_penalty=0.0,
+        holding_penalty=0.0,
+        reward_fn=reward_step_excess_log_return,
+    )
+    env = VecNormalize(
+        DummyVecEnv([lambda: base_env]),
+        norm_obs=False,
+        norm_reward=True,
+        gamma=0.995,
+    )
+    model = MaskablePPO(
+        "MlpPolicy",
+        env,
+        n_steps=16,
+        batch_size=16,
+        n_epochs=1,
+        gamma=0.995,
+        gae_lambda=0.95,
+        verbose=0,
+    )
+    model.learn(total_timesteps=32)
+    assert env.norm_obs is False
+    assert env.norm_reward is True
+    assert env.ret_rms.count > 0
+    env.close()

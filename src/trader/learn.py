@@ -11,7 +11,7 @@ from sb3_contrib import MaskablePPO
 from stable_baselines3.common.callbacks import CallbackList
 from stable_baselines3.common.logger import configure
 from stable_baselines3.common.monitor import Monitor
-from stable_baselines3.common.vec_env import DummyVecEnv
+from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
 
 from trader.callbacks import EpisodeLogger, EpisodeSummaryCallback
 from trader.environment import (
@@ -60,7 +60,9 @@ def main() -> None:
     monitored_env: Monitor[np.ndarray, int] = Monitor(
         base_env, str(log_dir), info_keywords=("is_success", "scenario")
     )
-    env = DummyVecEnv([lambda: monitored_env])
+    gamma = 0.995
+    raw_env = DummyVecEnv([lambda: monitored_env])
+    env = VecNormalize(raw_env, norm_obs=False, norm_reward=True, gamma=gamma)
 
     policy_kwargs = {"net_arch": {"pi": [128, 64], "vf": [128, 64]}}
     model = MaskablePPO(
@@ -72,8 +74,8 @@ def main() -> None:
         n_steps=2048,
         batch_size=128,
         n_epochs=5,
-        gamma=0.98,
-        gae_lambda=0.90,
+        gamma=gamma,
+        gae_lambda=0.95,
         ent_coef=0.03,
     )
     model.set_logger(sb3_logger)
