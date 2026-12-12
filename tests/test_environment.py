@@ -655,6 +655,35 @@ def test_custom_success_functions_and_baseline_value() -> None:
     assert info_bear_bh["is_success"] is True
     assert info_bear_init["is_success"] is False
 
+    # Pure Buy-and-Hold matches fee-adjusted baseline within float rounding -> True
+    for terminal_price in (137.37, 121.28, 73.19, 100.0):
+        bh_prices = np.linspace(95.0, 100.0, 65)
+        bh_prices[60:] = np.linspace(100.0, terminal_price, 5)
+        env_exact = CryptoTraderEnv(
+            initial_balance=1000.0,
+            crypto_prices=bh_prices,
+            transaction_fee_percent=0.005,
+            success_fn=success_vs_buy_and_hold,
+        )
+        env_exact.reset()
+        _, _, terminated, _, info_exact = env_exact.step(int(Actions.Buy))
+        while not terminated:
+            _, _, terminated, _, info_exact = env_exact.step(int(Actions.Hold))
+        assert info_exact["is_success"] is True
+
+    # Zero-fee Pure Buy-and-Hold matches gross Buy-and-Hold -> True
+    env_gross_exact = CryptoTraderEnv(
+        initial_balance=1000.0,
+        crypto_prices=bull_prices,
+        transaction_fee_percent=0.0,
+        success_fn=success_vs_gross_buy_and_hold,
+    )
+    env_gross_exact.reset()
+    _, _, terminated, _, info_gross_exact = env_gross_exact.step(int(Actions.Buy))
+    while not terminated:
+        _, _, terminated, _, info_gross_exact = env_gross_exact.step(int(Actions.Hold))
+    assert info_gross_exact["is_success"] is True
+
 
 def test_custom_reward_functions_step_excess_and_hybrid_terminal() -> None:
     """Verify reward_step_excess_return, reward_hybrid_terminal_excess, and validation."""

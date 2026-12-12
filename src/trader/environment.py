@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "ENDOGENOUS_FEATURE_NAMES",
+    "SUCCESS_REL_TOL",
     "Actions",
     "CryptoTraderEnv",
     "RewardFn",
@@ -53,6 +54,8 @@ ENDOGENOUS_FEATURE_NAMES: tuple[str, ...] = (
     "holding_steps_norm",
 )
 
+SUCCESS_REL_TOL: float = 1e-9
+
 SuccessFn = Callable[["CryptoTraderEnv"], bool]
 
 
@@ -62,13 +65,15 @@ def success_vs_initial_balance(env: CryptoTraderEnv) -> bool:
 
 
 def success_vs_buy_and_hold(env: CryptoTraderEnv) -> bool:
-    """Return True if portfolio value exceeds fee-adjusted Buy-and-Hold baseline."""
-    return bool(env._get_assets_value() > env.get_baseline_value(include_fee=True))
+    """Return True if portfolio matches or exceeds fee-adjusted Buy-and-Hold."""
+    baseline = env.get_baseline_value(include_fee=True)
+    return bool(env._get_assets_value() >= baseline * (1.0 - SUCCESS_REL_TOL))
 
 
 def success_vs_gross_buy_and_hold(env: CryptoTraderEnv) -> bool:
-    """Return True if portfolio value exceeds gross Buy-and-Hold index return."""
-    return bool(env._get_assets_value() > env.get_baseline_value(include_fee=False))
+    """Return True if portfolio matches or exceeds gross Buy-and-Hold index return."""
+    baseline = env.get_baseline_value(include_fee=False)
+    return bool(env._get_assets_value() >= baseline * (1.0 - SUCCESS_REL_TOL))
 
 
 class Actions(IntEnum):
