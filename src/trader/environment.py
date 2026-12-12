@@ -110,6 +110,7 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
         gbm_scenarios: Sequence[str] | None = None,
         reward_fn: RewardFn = reward_realized_trade,
         success_fn: SuccessFn = success_vs_buy_and_hold,
+        include_sunk_cost_features: bool = False,
     ) -> None:
         """Initialize the trading environment and precompute price signal features.
 
@@ -142,6 +143,10 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
                 ``reward_realized_trade``.
             success_fn: Callable evaluating ``info["is_success"]``. Defaults to
                 ``success_vs_buy_and_hold``.
+            include_sunk_cost_features: When ``True``, appends historical entry/exit
+                features (``unrealized_pnl``, ``rel_to_last_sell``,
+                ``holding_steps_norm``) after ``position``. Defaults to ``False``
+                so a fee-only mark-to-market MDP observes only binary ``position``.
         """
         super().__init__()
 
@@ -187,6 +192,7 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
             self.gbm_scenarios = None
         self.current_scenario: str | None = None
         self._configured_max_holding_steps: int | None = max_holding_steps
+        self.include_sunk_cost_features: bool = bool(include_sunk_cost_features)
         self.reward_fn: RewardFn = reward_fn
         self.success_fn: SuccessFn = success_fn
 
@@ -262,9 +268,14 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
             else self._configured_max_holding_steps
         )
         self.price_features = np.ascontiguousarray(raw_features, dtype=np.float32)
+        endogenous_names = (
+            ENDOGENOUS_FEATURE_NAMES
+            if self.include_sunk_cost_features
+            else ("position",)
+        )
         self.feature_names = [
             *price_feature_names,
-            *ENDOGENOUS_FEATURE_NAMES,
+            *endogenous_names,
         ]
 
     @staticmethod
@@ -458,29 +469,30 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
         obs = np.empty(len(self.feature_names), dtype=np.float32)
         obs[:num_price_features] = self.price_features[self.current_step]
 
-        current_price = float(self.crypto_prices[self.current_step])
         in_position = self.crypto_holdings > 0.0
-        position = 1.0 if in_position else 0.0
-        unrealized_pnl = (
-            (current_price - self.entry_price) / self.entry_price
-            if in_position and self.entry_price is not None
-            else 0.0
-        )
-        rel_to_last_sell = (
-            (current_price - self.last_sell_price) / self.last_sell_price
-            if self.last_sell_price is not None
-            else 0.0
-        )
-        holding_steps_norm = (
-            float(self.current_step - self.entry_step) / float(self.max_holding_steps)
-            if in_position and self.entry_step is not None
-            else 0.0
-        )
+        obs[num_price_features] = 1.0 if in_position else 0.0
 
-        obs[num_price_features] = position
-        obs[num_price_features + 1] = unrealized_pnl
-        obs[num_price_features + 2] = rel_to_last_sell
-        obs[num_price_features + 3] = holding_steps_norm
+        if self.include_sunk_cost_features:
+            current_price = float(self.crypto_prices[self.current_step])
+            unrealized_pnl = (
+                (current_price - self.entry_price) / self.entry_price
+                if in_position and self.entry_price is not None
+                else 0.0
+            )
+            rel_to_last_sell = (
+                (current_price - self.last_sell_price) / self.last_sell_price
+                if self.last_sell_price is not None
+                else 0.0
+            )
+            holding_steps_norm = (
+                float(self.current_step - self.entry_step)
+                / float(self.max_holding_steps)
+                if in_position and self.entry_step is not None
+                else 0.0
+            )
+            obs[num_price_features + 1] = unrealized_pnl
+            obs[num_price_features + 2] = rel_to_last_sell
+            obs[num_price_features + 3] = holding_steps_norm
         return obs
 
     def _get_assets_value(self) -> float:

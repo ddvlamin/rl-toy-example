@@ -84,20 +84,15 @@ def test_observation_space_and_cash_hold_zero_reward() -> None:
         log_ret_window=10,
         zscore_window=60,
     )
-    assert env.observation_space.shape == (22,)
+    assert env.observation_space.shape == (19,)
     assert env.observation_space.dtype == np.float32
     assert env.start_step == 60
     assert env.episode_length == 130 - 60 - 1
-    assert env.feature_names[-7:-4] == [
+    assert env.feature_names[-4:] == [
         "log_vr_5",
         "drift_to_noise",
         "mean_pullback_20",
-    ]
-    assert env.feature_names[-4:] == [
         "position",
-        "unrealized_pnl",
-        "rel_to_last_sell",
-        "holding_steps_norm",
     ]
 
     obs, info = env.reset()
@@ -105,7 +100,7 @@ def test_observation_space_and_cash_hold_zero_reward() -> None:
     np.testing.assert_allclose(
         obs[:18], expected_price_df.iloc[0].to_numpy(dtype=np.float32), atol=1e-6
     )
-    np.testing.assert_allclose(obs[18:], np.zeros(4, dtype=np.float32))
+    np.testing.assert_allclose(obs[18:], np.zeros(1, dtype=np.float32))
 
     step_idx = 0
     terminated = False
@@ -120,7 +115,7 @@ def test_observation_space_and_cash_hold_zero_reward() -> None:
             expected_price_df.iloc[step_idx].to_numpy(dtype=np.float32),
             atol=1e-6,
         )
-        np.testing.assert_allclose(obs[18:], np.zeros(4, dtype=np.float32))
+        np.testing.assert_allclose(obs[18:], np.zeros(1, dtype=np.float32))
 
     assert step_idx == env.episode_length
 
@@ -211,8 +206,23 @@ def test_condition_aware_shaping_buy_above_last_sell() -> None:
 
 
 def test_endogenous_portfolio_features_lifecycle() -> None:
-    """Verify position, unrealized_pnl, rel_to_last_sell, and holding_steps_norm."""
+    """Verify opt-in sunk-cost features and default position-only observation."""
     prices = _make_prices(120, seed=42)
+    env_minimal = CryptoTraderEnv(
+        initial_balance=1000.0,
+        crypto_prices=prices,
+        transaction_fee_percent=0.01,
+        log_ret_window=10,
+        zscore_window=60,
+    )
+    obs_min0, _ = env_minimal.reset()
+    assert obs_min0.shape == (19,)
+    assert obs_min0[18] == pytest.approx(0.0)
+    obs_min_buy, _, _, _, _ = env_minimal.step(int(Actions.Buy))
+    assert obs_min_buy[18] == pytest.approx(1.0)
+    obs_min_sell, _, _, _, _ = env_minimal.step(int(Actions.Sell))
+    assert obs_min_sell[18] == pytest.approx(0.0)
+
     env = CryptoTraderEnv(
         initial_balance=1000.0,
         crypto_prices=prices,
@@ -220,7 +230,9 @@ def test_endogenous_portfolio_features_lifecycle() -> None:
         log_ret_window=10,
         zscore_window=60,
         max_holding_steps=100,
+        include_sunk_cost_features=True,
     )
+    assert env.observation_space.shape == (22,)
     obs0, _ = env.reset()
     np.testing.assert_allclose(obs0[18:], np.zeros(4, dtype=np.float32))
 
