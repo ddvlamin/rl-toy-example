@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -24,6 +25,82 @@ from trader.rewards import reward_step_excess_log_return
 logger = logging.getLogger(__name__)
 
 
+def linear_schedule(
+    initial_value: float, final_value: float
+) -> Callable[[float], float]:
+    """Build a linear schedule from ``initial_value`` to ``final_value``.
+
+    Args:
+        initial_value: Value at the start of training (``progress_remaining == 1.0``).
+        final_value: Value at the end of training (``progress_remaining == 0.0``).
+
+    Returns:
+        Callable accepting SB3 ``progress_remaining`` in ``[0.0, 1.0]``.
+    """
+
+    def schedule(progress_remaining: float) -> float:
+        return final_value + progress_remaining * (initial_value - final_value)
+
+    return schedule
+
+
+def build_training_env(
+    scenarios: tuple[str, ...],
+    envs_per_scenario: int,
+    log_dir: Path,
+    gamma: float,
+) -> tuple[VecNormalize, int]:
+    """Create balanced multi-scenario parallel environments with reward normalization.
+
+    Args:
+        scenarios: Scenario keys from ``GBM_SCENARIOS`` to allocate workers across.
+        envs_per_scenario: Number of parallel workers dedicated to each scenario.
+        log_dir: Directory for per-worker ``Monitor`` CSV logs.
+        gamma: Discount factor used by ``VecNormalize`` return variance tracking.
+
+    Returns:
+        Tuple ``(vec_env, episode_length)``.
+    """
+    # Available reward_fn (trader.rewards): reward_realized_trade,
+    # reward_step_excess_return, reward_step_excess_log_return,
+    # reward_hybrid_terminal_excess, reward_baseline_delta, reward_vs_baseline_ratio
+    # Available success_fn: success_vs_buy_and_hold, success_vs_gross_buy_and_hold,
+    # success_vs_initial_balance
+    def make_env(scenario_name: str, worker_idx: int) -> Callable[[], Monitor[np.ndarray, int]]:
+        def _init() -> Monitor[np.ndarray, int]:
+            base_env = CryptoTraderEnv(
+                initial_balance=1000.0,
+                transaction_fee_percent=0.005,
+                log_ret_window=10,
+                zscore_window=60,
+                target_profit=0.0,
+                below_target_penalty=0.0,
+                buy_above_last_sell_penalty=0.0,
+                holding_penalty=0.0,
+                gbm_scenarios=(scenario_name,),
+                reward_fn=reward_step_excess_log_return,
+                success_fn=success_vs_buy_and_hold,
+            )
+            monitor_path = str(log_dir / f"env_{worker_idx}_{scenario_name}")
+            return Monitor(
+                base_env, monitor_path, info_keywords=("is_success", "scenario")
+            )
+
+        return _init
+
+    env_fns: list[Callable[[], Monitor[np.ndarray, int]]] = []
+    worker_idx = 0
+    for scenario_name in scenarios:
+        for _ in range(envs_per_scenario):
+            env_fns.append(make_env(scenario_name, worker_idx))
+            worker_idx += 1
+
+    raw_env = DummyVecEnv(env_fns)
+    episode_length = int(raw_env.get_attr("episode_length")[0])
+    vec_env = VecNormalize(raw_env, norm_obs=False, norm_reward=True, gamma=gamma)
+    return vec_env, episode_length
+
+
 def main() -> None:
     """Train MaskablePPO on stationary price features and save artifacts."""
     logging.basicConfig(level=logging.INFO)
@@ -33,36 +110,20 @@ def main() -> None:
     sb3_logger = configure(str(log_dir), ["stdout", "csv"])
 
     scenarios = tuple(GBM_SCENARIOS.keys())
+    envs_per_scenario = 2
+    gamma = 0.995
     logger.info(
-        "Initializing multi-scenario GBM trading environment across %s.",
+        "Initializing %d balanced GBM environments (%d per scenario) across %s.",
+        len(scenarios) * envs_per_scenario,
+        envs_per_scenario,
         list(scenarios),
     )
-    # Available reward_fn (trader.rewards): reward_realized_trade,
-    # reward_step_excess_return, reward_step_excess_log_return,
-    # reward_hybrid_terminal_excess, reward_baseline_delta, reward_vs_baseline_ratio
-    # Available success_fn: success_vs_buy_and_hold, success_vs_gross_buy_and_hold,
-    # success_vs_initial_balance
-    base_env = CryptoTraderEnv(
-        initial_balance=1000.0,
-        transaction_fee_percent=0.005,
-        log_ret_window=10,
-        zscore_window=60,
-        target_profit=0.0,
-        below_target_penalty=0.0,
-        buy_above_last_sell_penalty=0.0,
-        holding_penalty=0.0,
-        gbm_scenarios=scenarios,
-        reward_fn=reward_step_excess_log_return,
-        success_fn=success_vs_buy_and_hold,
+    env, episode_length = build_training_env(
+        scenarios=scenarios,
+        envs_per_scenario=envs_per_scenario,
+        log_dir=log_dir,
+        gamma=gamma,
     )
-    episode_length = base_env.episode_length
-
-    monitored_env: Monitor[np.ndarray, int] = Monitor(
-        base_env, str(log_dir), info_keywords=("is_success", "scenario")
-    )
-    gamma = 0.995
-    raw_env = DummyVecEnv([lambda: monitored_env])
-    env = VecNormalize(raw_env, norm_obs=False, norm_reward=True, gamma=gamma)
 
     policy_kwargs = {"net_arch": {"pi": [128, 64], "vf": [128, 64]}}
     model = MaskablePPO(
@@ -70,13 +131,13 @@ def main() -> None:
         env,
         policy_kwargs=policy_kwargs,
         verbose=1,
-        learning_rate=1e-4,
+        learning_rate=linear_schedule(3e-4, 3e-5),
         n_steps=2048,
-        batch_size=128,
-        n_epochs=5,
+        batch_size=256,
+        n_epochs=10,
         gamma=gamma,
         gae_lambda=0.95,
-        ent_coef=0.03,
+        ent_coef=0.01,
     )
     model.set_logger(sb3_logger)
 
