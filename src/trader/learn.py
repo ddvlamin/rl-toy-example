@@ -14,7 +14,12 @@ from stable_baselines3.common.logger import configure
 from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
 
-from trader.callbacks import EpisodeLogger, EpisodeSummaryCallback
+from trader.callbacks import (
+    EntropyScheduleCallback,
+    EpisodeLogger,
+    EpisodeSummaryCallback,
+    ScenarioValidationCallback,
+)
 from trader.environment import (
     CryptoTraderEnv,
     success_vs_buy_and_hold,
@@ -128,7 +133,10 @@ def main() -> None:
         gamma=gamma,
     )
 
-    policy_kwargs = {"net_arch": {"pi": [128, 64], "vf": [128, 64]}}
+    policy_kwargs = {"net_arch": {"pi": [256, 128], "vf": [256, 128]}}
+    num_episodes_to_train = 6000
+    total_timesteps_estimate = num_episodes_to_train * episode_length
+
     model = MaskablePPO(
         "MlpPolicy",
         env,
@@ -140,16 +148,29 @@ def main() -> None:
         n_epochs=10,
         gamma=gamma,
         gae_lambda=0.95,
-        ent_coef=0.01,
+        ent_coef=0.025,
     )
     model.set_logger(sb3_logger)
 
-    num_episodes_to_train = 10000
-    total_timesteps_estimate = num_episodes_to_train * episode_length
-
     episode_log_callback = EpisodeSummaryCallback(verbose=1)
     episode_logger = EpisodeLogger(logfile=log_dir / "episode_steps_log.tsv")
-    callback_list = CallbackList([episode_logger, episode_log_callback])
+    entropy_callback = EntropyScheduleCallback(
+        initial_ent_coef=0.025,
+        final_ent_coef=0.005,
+        total_timesteps=total_timesteps_estimate,
+    )
+    validation_callback = ScenarioValidationCallback(
+        scenarios=scenarios,
+        eval_freq=max(163_840, episode_length * 500),
+        n_episodes=50,
+        eval_seed=1001,
+        best_model_path=MODEL_SAVE_PATH,
+        best_vec_normalize_path=VEC_NORMALIZE_PATH,
+        verbose=1,
+    )
+    callback_list = CallbackList(
+        [episode_logger, episode_log_callback, entropy_callback, validation_callback]
+    )
 
     logger.info(
         "Training for %d episodes (%d timesteps).",
@@ -162,10 +183,12 @@ def main() -> None:
         callback=callback_list,
     )
 
-    model.save(str(MODEL_SAVE_PATH))
-    env.save(str(VEC_NORMALIZE_PATH))
+    if validation_callback.eval_count == 0:
+        model.save(str(MODEL_SAVE_PATH))
+        env.save(str(VEC_NORMALIZE_PATH))
     logger.info(
-        "Training complete. Saved model to '%s.zip' and VecNormalize stats to '%s'.",
+        "Training complete. Best cross-scenario score=%.4f saved to '%s.zip' and '%s'.",
+        validation_callback.best_score,
         MODEL_SAVE_PATH,
         VEC_NORMALIZE_PATH,
     )
