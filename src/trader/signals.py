@@ -18,6 +18,7 @@ SMA_SHORT_WINDOW: int = 10
 SMA_LONG_WINDOW: int = 50
 PULLBACK_WINDOW: int = 20
 PULLBACK_MEAN_WINDOW: int = 30
+FAST_REGIME_WINDOW: int = 20
 
 
 def subsample_data(df: pd.DataFrame, freq: str = "h") -> pd.DataFrame:
@@ -81,6 +82,23 @@ def _rolling_std(values: np.ndarray, window: int, ddof: int = 1) -> np.ndarray:
     return result
 
 
+def _compute_rolling_return_moments(
+    log_ret: np.ndarray,
+    window: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute trailing window mean, std, and sample variance of 1-step log returns."""
+    n = log_ret.shape[0]
+    roll_mean = np.full(n, np.nan, dtype=np.float64)
+    roll_std = np.full(n, np.nan, dtype=np.float64)
+    roll_var = np.full(n, np.nan, dtype=np.float64)
+    if n > window:
+        w_views = sliding_window_view(log_ret[1:], window_shape=window)
+        roll_mean[window:] = w_views.mean(axis=1)
+        roll_var[window:] = w_views.var(axis=1, ddof=1)
+        roll_std[window:] = np.sqrt(roll_var[window:])
+    return roll_mean, roll_std, roll_var
+
+
 def _compute_log_return_stats(
     prices_arr: np.ndarray,
     zscore_window: int,
@@ -92,15 +110,9 @@ def _compute_log_return_stats(
     if n > 1:
         log_ret[1:] = np.diff(log_prices)
 
-    roll_mean = np.full(n, np.nan, dtype=np.float64)
-    roll_std = np.full(n, np.nan, dtype=np.float64)
-    roll_var = np.full(n, np.nan, dtype=np.float64)
-    if n > zscore_window:
-        w_views = sliding_window_view(log_ret[1:], window_shape=zscore_window)
-        roll_mean[zscore_window:] = w_views.mean(axis=1)
-        roll_var[zscore_window:] = w_views.var(axis=1, ddof=1)
-        roll_std[zscore_window:] = np.sqrt(roll_var[zscore_window:])
-
+    roll_mean, roll_std, roll_var = _compute_rolling_return_moments(
+        log_ret, window=zscore_window
+    )
     return log_prices, log_ret, roll_mean, roll_std, roll_var
 
 
@@ -202,8 +214,9 @@ def compute_stationary_price_features(
     4. Fractional distances from 10/50-period SMAs and 10/50 SMA spread.
     5. Causal regime-detection features: clipped log 5-step Variance Ratio
        (``log_vr_5``), clipped trailing drift-to-noise ratio
-       (``drift_to_noise``), and trailing 30-step mean of 20-period fractional
-       pullback (``mean_pullback_20``).
+       (``drift_to_noise``), trailing 30-step mean of 20-period fractional
+       pullback (``mean_pullback_20``), and fast 20-step regime features
+       (``log_vr_5_20``, ``drift_to_noise_20``).
 
     Args:
         prices: Strictly positive, finite 1D sequence of asset prices.
@@ -213,7 +226,7 @@ def compute_stationary_price_features(
 
     Returns:
         A tuple ``(feature_matrix, feature_names, start_step)`` where
-        ``feature_matrix`` has shape ``(len(prices), log_ret_window + 8)`` with
+        ``feature_matrix`` has shape ``(len(prices), log_ret_window + 10)`` with
         warmup rows ``[:start_step]`` containing ``NaN`` and rows ``[start_step:]``
         guaranteed finite.
     """
@@ -248,6 +261,13 @@ def compute_stationary_price_features(
         pullback_window=PULLBACK_WINDOW,
         mean_window=PULLBACK_MEAN_WINDOW,
     )
+    roll_mean_20, roll_std_20, var_1_20 = _compute_rolling_return_moments(
+        log_ret, window=FAST_REGIME_WINDOW
+    )
+    log_vr_5_20 = _compute_log_variance_ratio(
+        log_prices, var_1_20, zscore_window=FAST_REGIME_WINDOW, lag=VR_LAG
+    )
+    drift_to_noise_20 = np.clip(roll_mean_20 / (roll_std_20 + EPSILON), -1.0, 1.0)
 
     feature_matrix = np.column_stack(
         [
@@ -260,6 +280,8 @@ def compute_stationary_price_features(
             log_vr_5,
             drift_to_noise,
             mean_pullback_20,
+            log_vr_5_20,
+            drift_to_noise_20,
         ]
     )
     feature_names = [
@@ -273,9 +295,12 @@ def compute_stationary_price_features(
         "log_vr_5",
         "drift_to_noise",
         "mean_pullback_20",
+        "log_vr_5_20",
+        "drift_to_noise_20",
     ]
     start_step = max(
         zscore_window,
+        FAST_REGIME_WINDOW,
         RSI_WINDOW,
         BB_WINDOW - 1,
         SMA_SHORT_WINDOW - 1,
