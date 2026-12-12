@@ -32,7 +32,7 @@ def test_build_training_env_balances_scenarios_and_trains(tmp_path: Path) -> Non
     )
     assert isinstance(env, VecNormalize)
     assert env.num_envs == 2 * len(scenarios)
-    assert env.norm_obs is False
+    assert env.norm_obs is True
     assert env.norm_reward is True
     assert env.gamma == pytest.approx(0.995)
     assert episode_length > 0

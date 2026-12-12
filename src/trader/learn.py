@@ -24,6 +24,9 @@ from trader.rewards import reward_step_excess_log_return
 
 logger = logging.getLogger(__name__)
 
+MODEL_SAVE_PATH: Path = Path("maskable_ppo_crypto_trader")
+VEC_NORMALIZE_PATH: Path = Path("vec_normalize.pkl")
+
 
 def linear_schedule(
     initial_value: float, final_value: float
@@ -97,7 +100,7 @@ def build_training_env(
 
     raw_env = DummyVecEnv(env_fns)
     episode_length = int(raw_env.get_attr("episode_length")[0])
-    vec_env = VecNormalize(raw_env, norm_obs=False, norm_reward=True, gamma=gamma)
+    vec_env = VecNormalize(raw_env, norm_obs=True, norm_reward=True, gamma=gamma)
     return vec_env, episode_length
 
 
@@ -159,8 +162,13 @@ def main() -> None:
         callback=callback_list,
     )
 
-    model.save("maskable_ppo_crypto_trader")
-    logger.info("Training complete. Model saved as 'maskable_ppo_crypto_trader'.")
+    model.save(str(MODEL_SAVE_PATH))
+    env.save(str(VEC_NORMALIZE_PATH))
+    logger.info(
+        "Training complete. Saved model to '%s.zip' and VecNormalize stats to '%s'.",
+        MODEL_SAVE_PATH,
+        VEC_NORMALIZE_PATH,
+    )
 
 
 if __name__ == "__main__":
