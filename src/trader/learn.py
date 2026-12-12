@@ -16,12 +16,10 @@ from stable_baselines3.common.vec_env import DummyVecEnv
 from trader.callbacks import EpisodeLogger, EpisodeSummaryCallback
 from trader.environment import (
     CryptoTraderEnv,
-    reward_hybrid_terminal_excess,
     success_vs_buy_and_hold,
-    reward_baseline_delta,
-    reward_step_excess_return,
 )
 from trader.random_walk import GBM_SCENARIOS
+from trader.rewards import reward_step_excess_log_return
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +37,8 @@ def main() -> None:
         "Initializing multi-scenario GBM trading environment across %s.",
         list(scenarios),
     )
-    # Available reward_fn: reward_realized_trade, reward_step_excess_return,
+    # Available reward_fn (trader.rewards): reward_realized_trade,
+    # reward_step_excess_return, reward_step_excess_log_return,
     # reward_hybrid_terminal_excess, reward_baseline_delta, reward_vs_baseline_ratio
     # Available success_fn: success_vs_buy_and_hold, success_vs_gross_buy_and_hold,
     # success_vs_initial_balance
@@ -48,11 +47,12 @@ def main() -> None:
         transaction_fee_percent=0.005,
         log_ret_window=10,
         zscore_window=60,
-        buy_above_last_sell_penalty=0.01,
-        target_profit=0.05,
-        below_target_penalty=0.02,
+        target_profit=0.0,
+        below_target_penalty=0.0,
+        buy_above_last_sell_penalty=0.0,
+        holding_penalty=0.0,
         gbm_scenarios=scenarios,
-        reward_fn=reward_hybrid_terminal_excess,
+        reward_fn=reward_step_excess_log_return,
         success_fn=success_vs_buy_and_hold,
     )
     episode_length = base_env.episode_length
