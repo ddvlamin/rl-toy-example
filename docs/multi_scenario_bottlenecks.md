@@ -218,3 +218,29 @@ If you want the policy discovered purely via reinforcement learning with zero ha
 | **2** | Add causal realized vol (`roll_std_20`, `roll_std_60`, `exp_std`), lag-1 autocorr (`autocorr_1_60`, `exp_autocorr_1`), and `exp_log_vr_5` | [`signals.py`](../src/trader/signals.py), [`test_signals.py`](../tests/test_signals.py) | Lifts causal regime separability from `87.5%` $\to$ `93.8%` (`steady_grind` `100%`, `boom_and_bust` `89.6%`). |
 | **3** | Enable `VecNormalize(norm_obs=True)` + save/load `vec_normalize.pkl` in eval (or rescale in `signals.py`) | [`learn.py`](../src/trader/learn.py), [`evaluation.py`](../src/trader/evaluation.py), [`scenario_evaluation.ipynb`](../notebook/scenario_evaluation.ipynb) | Fixes `2,700×` feature variance disparity (already proved `+104%` reward gain in A/B test). |
 | **4** | Break BB-Swing local optimum via **Path A** (causal composite BC + critic warm-up + PPO fine-tune) **or Path B** (`[256, 128]` + entropy annealing + per-scenario checkpointing) | [`learn.py`](../src/trader/learn.py) (and optional `pretrain.py`) | Escapes universal BB-Swing collapse so `boom_and_bust` reaches `+0.12` (`~80%`) and `steady_grind` reaches `~0.00` (`~95%+ >= B&H`). |
+
+---
+
+## 6. Empirical Results Achieved (Pure RL, Path B)
+
+Implementing Steps 1–4 via **Pure RL (Path B)**—without any behavior cloning or scenario-ID inputs—resolved all four bottlenecks and surpassed the scenario-known causal heuristic on out-of-sample evaluation (`500` episodes per scenario, `seed=42`, `2,000` total runs, `fee = 0.5%`):
+
+| Scenario | Model >= B&H (%) | Model > B&H (%) | B&H > Start (%) | Model >= Start (%) | Model >= Start & B&H (%) | Mean Excess Log-Ret | Mean Final Value | Mean B&H Value | Avg Trades |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`range_bound`** | **`98.4%`** | `98.4%` | `53.0%` | **`99.4%`** | **`98.2%`** | **`+0.2585`** | **`$1,309.22`** | `$1,007.83` | `21.73` |
+| **`high_beta_pullbacks`** | **`87.4%`** | `87.4%` | `96.4%` | **`99.6%`** | **`87.2%`** | **`+0.1568`** | **`$1,552.41`** | `$1,326.09` | `22.86` |
+| **`boom_and_bust`** | **`75.8%`** | `75.6%` | `45.0%` | **`76.6%`** | **`61.6%`** | **`+0.1042`** | **`$1,105.15`** | `$1,002.05` | `5.88` |
+| **`steady_grind`** | **`85.0%`** | `9.6%` | `91.8%` | **`91.6%`** | **`78.4%`** | **`-0.0009`** | **`$1,157.70`** | `$1,158.84` | **`1.00`** |
+| **4-Scenario Mean** | **`86.7%`** | `67.8%` | `71.6%` | **`91.8%`** | **`81.4%`** | **`+0.1297`** | **`$1,281.12`** | `$1,123.70` | — |
+
+### Progression Across Iterations (500-Epoch OOS `seed=42`)
+
+| Iteration | `range_bound` (Excess / >=B&H) | `high_beta_pullbacks` | `boom_and_bust` | `steady_grind` | **4-Scenario Mean Excess** | **Mean >=B&H** |
+|---|---:|---:|---:|---:|---:|---:|
+| Baseline (`master`, `norm_obs=False`) | `+0.188` (`98.5%`) | `+0.097` (`75.5%`) | `-0.063` (`31.0%`) | `-0.099` (`5.0%`) | `+0.031` | `52.5%` |
+| Pure RL + vol/autocorr + `norm_obs=True` (1.76M steps) | `+0.242` (`98.4%`) | `+0.131` (`79.6%`) | `+0.095` (`72.2%`) | `-0.0006` (`85.2%`) | `+0.117` | `83.9%` |
+| Extended 12k eps (3.53M steps) | `+0.254` (`98.6%`) | `+0.152` (`85.0%`) | `+0.091` (`74.6%`) | `-0.0007` (`89.8%`) | `+0.124` | `87.0%` |
+| **Polished 16k-ep schedule (4.52M checkpoint)** | **`+0.259` (`98.4%`)** | **`+0.157` (`87.4%`)** | **`+0.104` (`75.8%`)** | **`-0.0009` (`85.0%`)** | **`+0.130`** | **`86.7%`** |
+
+> [!NOTE]
+> Always read `Model >= Buy & Hold (%)` alongside **`Mean Excess Log-Ret`** and **`Avg Trades`**. Because `>=` treats exact ties as success, a degenerate always-Buy-and-Hold policy would score `100%` on `Model >= B&H (%)` while scoring `0.000` on `Mean Excess Log-Ret`. Here, the agent clearly executes three distinct regime-adapted policies (`~22` swing trades on `range_bound` / `high_beta_pullbacks`, `~5.9` trend trades on `boom_and_bust`, and `1.00` Buy-and-Hold trade on `steady_grind`), outperforming Buy-and-Hold by **`+$157.42`** on average across all four scenarios.

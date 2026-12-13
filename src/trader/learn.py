@@ -134,7 +134,7 @@ def main() -> None:
     )
 
     policy_kwargs = {"net_arch": {"pi": [256, 128], "vf": [256, 128]}}
-    num_episodes_to_train = 12000
+    num_episodes_to_train = 16000
     total_timesteps_estimate = num_episodes_to_train * episode_length
 
     model = MaskablePPO(
@@ -142,7 +142,7 @@ def main() -> None:
         env,
         policy_kwargs=policy_kwargs,
         verbose=1,
-        learning_rate=linear_schedule(3e-4, 3e-5),
+        learning_rate=linear_schedule(3e-4, 5e-6),
         n_steps=2048,
         batch_size=256,
         n_epochs=10,
@@ -156,7 +156,7 @@ def main() -> None:
     episode_logger = EpisodeLogger(logfile=log_dir / "episode_steps_log.tsv")
     entropy_callback = EntropyScheduleCallback(
         initial_ent_coef=0.025,
-        final_ent_coef=0.002,
+        final_ent_coef=0.0005,
         total_timesteps=total_timesteps_estimate,
     )
     validation_callback = ScenarioValidationCallback(
