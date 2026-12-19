@@ -16,9 +16,36 @@ from trader.random_walk import (
     generate_gbm_regimes,
     sample_gbm_scenario,
 )
+from trader.rewards import (
+    RewardFn,
+    reward_baseline_delta,
+    reward_hybrid_terminal_excess,
+    reward_realized_trade,
+    reward_step_excess_log_return,
+    reward_step_excess_return,
+    reward_vs_baseline_ratio,
+)
 from trader.signals import compute_stationary_price_features
 
 logger = logging.getLogger(__name__)
+
+__all__ = [
+    "ENDOGENOUS_FEATURE_NAMES",
+    "SUCCESS_REL_TOL",
+    "Actions",
+    "CryptoTraderEnv",
+    "RewardFn",
+    "SuccessFn",
+    "reward_baseline_delta",
+    "reward_hybrid_terminal_excess",
+    "reward_realized_trade",
+    "reward_step_excess_log_return",
+    "reward_step_excess_return",
+    "reward_vs_baseline_ratio",
+    "success_vs_buy_and_hold",
+    "success_vs_gross_buy_and_hold",
+    "success_vs_initial_balance",
+]
 
 ENDOGENOUS_FEATURE_NAMES: tuple[str, ...] = (
     "position",
@@ -27,8 +54,9 @@ ENDOGENOUS_FEATURE_NAMES: tuple[str, ...] = (
     "holding_steps_norm",
 )
 
+SUCCESS_REL_TOL: float = 1e-9
+
 SuccessFn = Callable[["CryptoTraderEnv"], bool]
-RewardFn = Callable[["CryptoTraderEnv", float, float, float, bool], float]
 
 
 def success_vs_initial_balance(env: CryptoTraderEnv) -> bool:
@@ -37,98 +65,15 @@ def success_vs_initial_balance(env: CryptoTraderEnv) -> bool:
 
 
 def success_vs_buy_and_hold(env: CryptoTraderEnv) -> bool:
-    """Return True if portfolio value exceeds fee-adjusted Buy-and-Hold baseline."""
-    return bool(env._get_assets_value() > env.get_baseline_value(include_fee=True))
+    """Return True if portfolio matches or exceeds fee-adjusted Buy-and-Hold."""
+    baseline = env.get_baseline_value(include_fee=True)
+    return bool(env._get_assets_value() >= baseline * (1.0 - SUCCESS_REL_TOL))
 
 
 def success_vs_gross_buy_and_hold(env: CryptoTraderEnv) -> bool:
-    """Return True if portfolio value exceeds gross Buy-and-Hold index return."""
-    return bool(env._get_assets_value() > env.get_baseline_value(include_fee=False))
-
-
-def reward_realized_trade(
-    env: CryptoTraderEnv,
-    trade_reward: float,
-    prev_portfolio_value: float,
-    prev_price: float,
-    terminated: bool,
-) -> float:
-    """Compute realized round-trip trade reward with holding and exit shaping."""
-    del prev_portfolio_value, prev_price
-    reward = trade_reward
-    if env.crypto_holdings > 0.0:
-        reward -= env.holding_penalty
-        if terminated and env.entry_price is not None:
-            current_price = float(env.crypto_prices[env.current_step])
-            reward += env._compute_exit_reward(current_price, env.entry_price)
-    return float(reward)
-
-
-def reward_step_excess_return(
-    env: CryptoTraderEnv,
-    trade_reward: float,
-    prev_portfolio_value: float,
-    prev_price: float,
-    terminated: bool,
-) -> float:
-    """Compute step-by-step differential return over Buy-and-Hold market return."""
-    del trade_reward, terminated
-    agent_ret = (env._get_assets_value() - prev_portfolio_value) / prev_portfolio_value
-    current_price = float(env.crypto_prices[env.current_step])
-    market_ret = (current_price - prev_price) / prev_price
-    return float(agent_ret - market_ret)
-
-
-def reward_hybrid_terminal_excess(
-    env: CryptoTraderEnv,
-    trade_reward: float,
-    prev_portfolio_value: float,
-    prev_price: float,
-    terminated: bool,
-) -> float:
-    """Compute realized trade rewards plus terminal excess over Buy-and-Hold."""
-    reward = reward_realized_trade(
-        env, trade_reward, prev_portfolio_value, prev_price, terminated
-    )
-    if terminated:
-        excess = (
-            env._get_assets_value() - env.get_baseline_value(include_fee=True)
-        ) / env.initial_balance
-        reward += excess
-    return float(reward)
-
-
-def reward_baseline_delta(
-    env: CryptoTraderEnv,
-    trade_reward: float,
-    prev_portfolio_value: float,
-    prev_price: float,
-    terminated: bool,
-) -> float:
-    """Compute step change in (portfolio_value - baseline_value) / initial_balance."""
-    del trade_reward, terminated
-    start_price = float(env.crypto_prices[env.start_step])
-    fee_factor = 1.0 - env.transaction_fee_percent
-    prev_baseline = env.initial_balance * fee_factor * (prev_price / start_price)
-    current_baseline = env.get_baseline_value(include_fee=True)
-    current_portfolio = env._get_assets_value()
-    delta_gap = (current_portfolio - current_baseline) - (
-        prev_portfolio_value - prev_baseline
-    )
-    return float(delta_gap / env.initial_balance)
-
-
-def reward_vs_baseline_ratio(
-    env: CryptoTraderEnv,
-    trade_reward: float,
-    prev_portfolio_value: float,
-    prev_price: float,
-    terminated: bool,
-) -> float:
-    """Compute relative outperformance (portfolio_value - baseline_value) / baseline_value."""
-    del trade_reward, prev_portfolio_value, prev_price, terminated
-    baseline_value = env.get_baseline_value(include_fee=True)
-    return float((env._get_assets_value() - baseline_value) / baseline_value)
+    """Return True if portfolio matches or exceeds gross Buy-and-Hold index return."""
+    baseline = env.get_baseline_value(include_fee=False)
+    return bool(env._get_assets_value() >= baseline * (1.0 - SUCCESS_REL_TOL))
 
 
 class Actions(IntEnum):
@@ -170,6 +115,7 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
         gbm_scenarios: Sequence[str] | None = None,
         reward_fn: RewardFn = reward_realized_trade,
         success_fn: SuccessFn = success_vs_buy_and_hold,
+        include_sunk_cost_features: bool = False,
     ) -> None:
         """Initialize the trading environment and precompute price signal features.
 
@@ -202,6 +148,10 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
                 ``reward_realized_trade``.
             success_fn: Callable evaluating ``info["is_success"]``. Defaults to
                 ``success_vs_buy_and_hold``.
+            include_sunk_cost_features: When ``True``, appends historical entry/exit
+                features (``unrealized_pnl``, ``rel_to_last_sell``,
+                ``holding_steps_norm``) after ``position``. Defaults to ``False``
+                so a fee-only mark-to-market MDP observes only binary ``position``.
         """
         super().__init__()
 
@@ -247,6 +197,7 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
             self.gbm_scenarios = None
         self.current_scenario: str | None = None
         self._configured_max_holding_steps: int | None = max_holding_steps
+        self.include_sunk_cost_features: bool = bool(include_sunk_cost_features)
         self.reward_fn: RewardFn = reward_fn
         self.success_fn: SuccessFn = success_fn
 
@@ -322,9 +273,14 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
             else self._configured_max_holding_steps
         )
         self.price_features = np.ascontiguousarray(raw_features, dtype=np.float32)
+        endogenous_names = (
+            ENDOGENOUS_FEATURE_NAMES
+            if self.include_sunk_cost_features
+            else ("position",)
+        )
         self.feature_names = [
             *price_feature_names,
-            *ENDOGENOUS_FEATURE_NAMES,
+            *endogenous_names,
         ]
 
     @staticmethod
@@ -518,29 +474,30 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
         obs = np.empty(len(self.feature_names), dtype=np.float32)
         obs[:num_price_features] = self.price_features[self.current_step]
 
-        current_price = float(self.crypto_prices[self.current_step])
         in_position = self.crypto_holdings > 0.0
-        position = 1.0 if in_position else 0.0
-        unrealized_pnl = (
-            (current_price - self.entry_price) / self.entry_price
-            if in_position and self.entry_price is not None
-            else 0.0
-        )
-        rel_to_last_sell = (
-            (current_price - self.last_sell_price) / self.last_sell_price
-            if self.last_sell_price is not None
-            else 0.0
-        )
-        holding_steps_norm = (
-            float(self.current_step - self.entry_step) / float(self.max_holding_steps)
-            if in_position and self.entry_step is not None
-            else 0.0
-        )
+        obs[num_price_features] = 1.0 if in_position else 0.0
 
-        obs[num_price_features] = position
-        obs[num_price_features + 1] = unrealized_pnl
-        obs[num_price_features + 2] = rel_to_last_sell
-        obs[num_price_features + 3] = holding_steps_norm
+        if self.include_sunk_cost_features:
+            current_price = float(self.crypto_prices[self.current_step])
+            unrealized_pnl = (
+                (current_price - self.entry_price) / self.entry_price
+                if in_position and self.entry_price is not None
+                else 0.0
+            )
+            rel_to_last_sell = (
+                (current_price - self.last_sell_price) / self.last_sell_price
+                if self.last_sell_price is not None
+                else 0.0
+            )
+            holding_steps_norm = (
+                float(self.current_step - self.entry_step)
+                / float(self.max_holding_steps)
+                if in_position and self.entry_step is not None
+                else 0.0
+            )
+            obs[num_price_features + 1] = unrealized_pnl
+            obs[num_price_features + 2] = rel_to_last_sell
+            obs[num_price_features + 3] = holding_steps_norm
         return obs
 
     def _get_assets_value(self) -> float:

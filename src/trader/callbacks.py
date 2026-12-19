@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import logging
+import math
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TextIO
 
 import numpy as np
+import pandas as pd
 import torch as th
+from sb3_contrib import MaskablePPO
 from stable_baselines3 import DQN
 from stable_baselines3.common.callbacks import BaseCallback
+from stable_baselines3.common.vec_env import VecNormalize
+
+from trader.evaluation import evaluate_scenarios_batch, summarize_evaluation_results
 
 logger = logging.getLogger(__name__)
 
@@ -185,4 +192,149 @@ class StopTrainingOnEpisodeCount(BaseCallback):
                     "Stopping training: reached %d episodes.", self.episode_count
                 )
             return False
+        return True
+
+
+class EntropyScheduleCallback(BaseCallback):
+    """Callback that linearly anneals ``model.ent_coef`` over training timesteps."""
+
+    def __init__(
+        self,
+        initial_ent_coef: float,
+        final_ent_coef: float,
+        total_timesteps: int,
+        verbose: int = 0,
+    ) -> None:
+        """Initialize the linear entropy schedule callback.
+
+        Args:
+            initial_ent_coef: Starting entropy coefficient at timestep 0.
+            final_ent_coef: Ending entropy coefficient at ``total_timesteps``.
+            total_timesteps: Total planned training timesteps for annealing.
+            verbose: Verbosity level.
+        """
+        super().__init__(verbose)
+        self.initial_ent_coef: float = float(initial_ent_coef)
+        self.final_ent_coef: float = float(final_ent_coef)
+        self.total_timesteps: int = max(int(total_timesteps), 1)
+
+    def _on_step(self) -> bool:
+        """Update ``model.ent_coef`` based on current training progress."""
+        progress = min(float(self.num_timesteps) / float(self.total_timesteps), 1.0)
+        new_ent = self.initial_ent_coef + progress * (
+            self.final_ent_coef - self.initial_ent_coef
+        )
+        if hasattr(self.model, "ent_coef"):
+            self.model.ent_coef = new_ent
+        return True
+
+
+class ScenarioValidationCallback(BaseCallback):
+    """Periodically evaluate across all GBM scenarios and checkpoint best policy."""
+
+    def __init__(
+        self,
+        scenarios: Sequence[str],
+        eval_freq: int,
+        n_episodes: int = 50,
+        eval_seed: int = 1001,
+        best_model_path: str | Path = Path("maskable_ppo_crypto_trader"),
+        best_vec_normalize_path: str | Path = Path("vec_normalize.pkl"),
+        initial_balance: float = 1000.0,
+        transaction_fee_percent: float = 0.005,
+        verbose: int = 1,
+    ) -> None:
+        """Initialize the periodic multi-scenario validation callback.
+
+        Args:
+            scenarios: Scenario keys from ``GBM_SCENARIOS`` to evaluate.
+            eval_freq: Evaluation interval in environment timesteps.
+            n_episodes: Fixed-seed episodes per scenario per evaluation pass.
+            eval_seed: Deterministic seed separate from final test evaluation.
+            best_model_path: Output stem for saving the best ``MaskablePPO`` model.
+            best_vec_normalize_path: Output path for matching ``VecNormalize`` stats.
+            initial_balance: Episode starting balance.
+            transaction_fee_percent: Proportional per-side trading fee.
+            verbose: Verbosity level.
+        """
+        super().__init__(verbose)
+        self.scenarios: tuple[str, ...] = tuple(scenarios)
+        self.eval_freq: int = max(int(eval_freq), 1)
+        self.n_episodes: int = int(n_episodes)
+        self.eval_seed: int = int(eval_seed)
+        self.best_model_path: Path = Path(best_model_path)
+        self.best_vec_normalize_path: Path = Path(best_vec_normalize_path)
+        self.initial_balance: float = float(initial_balance)
+        self.transaction_fee_percent: float = float(transaction_fee_percent)
+        self._last_eval_step: int = 0
+        self.eval_count: int = 0
+        self.best_score: float = -math.inf
+        self.last_summary: pd.DataFrame | None = None
+
+    def _on_step(self) -> bool:
+        """Trigger deterministic multi-scenario evaluation every ``eval_freq`` steps."""
+        if self.num_timesteps - self._last_eval_step < self.eval_freq:
+            return True
+
+        self._last_eval_step = self.num_timesteps
+        self.eval_count += 1
+        if not isinstance(self.model, MaskablePPO):
+            return True
+
+        vec_norm = (
+            self.training_env
+            if isinstance(self.training_env, VecNormalize)
+            else None
+        )
+        results_df = evaluate_scenarios_batch(
+            policy=self.model,
+            scenarios=self.scenarios,
+            n_episodes=self.n_episodes,
+            seed=self.eval_seed,
+            initial_balance=self.initial_balance,
+            transaction_fee_percent=self.transaction_fee_percent,
+            vec_normalize=vec_norm,
+        )
+        summary_df = summarize_evaluation_results(
+            results_df, initial_balance=self.initial_balance
+        )
+        self.last_summary = summary_df
+
+        excess_col = summary_df["Mean Excess Log-Ret"].to_numpy(dtype=np.float64)
+        mean_excess = float(np.mean(excess_col))
+        worst_excess = float(np.min(excess_col))
+        score = mean_excess + worst_excess
+
+        for scen_name, row in summary_df.iterrows():
+            self.logger.record(
+                f"eval/{scen_name}/excess_log_ret", float(row["Mean Excess Log-Ret"])
+            )
+            self.logger.record(
+                f"eval/{scen_name}/ge_bh_pct", float(row["Model >= Buy & Hold (%)"])
+            )
+        self.logger.record("eval/cross_scenario_score", score)
+
+        if self.verbose > 0:
+            logger.info(
+                "Validation @ t=%d | score=%.4f (mean=%+.4f, worst=%+.4f)\n%s",
+                self.num_timesteps,
+                score,
+                mean_excess,
+                worst_excess,
+                summary_df.to_string(),
+            )
+
+        if score > self.best_score:
+            self.best_score = score
+            self.best_model_path.parent.mkdir(parents=True, exist_ok=True)
+            self.model.save(str(self.best_model_path))
+            if vec_norm is not None:
+                self.best_vec_normalize_path.parent.mkdir(parents=True, exist_ok=True)
+                vec_norm.save(str(self.best_vec_normalize_path))
+            if self.verbose > 0:
+                logger.info(
+                    "Saved new best cross-scenario checkpoint (score=%.4f) to %s",
+                    score,
+                    self.best_model_path,
+                )
         return True
