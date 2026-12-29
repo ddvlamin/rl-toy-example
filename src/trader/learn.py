@@ -53,6 +53,37 @@ def linear_schedule(
     return schedule
 
 
+def compute_eval_freq(
+    eval_every_n_episodes: int,
+    episode_length: int,
+    rollout_size: int,
+) -> int:
+    """Convert an episode-based validation interval to rollout-aligned timesteps.
+
+    Args:
+        eval_every_n_episodes: Target number of episodes between validations (>= 1).
+        episode_length: Number of environment steps per episode (>= 1).
+        rollout_size: Timesteps per PPO rollout (``n_envs * n_steps``, >= 1).
+
+    Returns:
+        Validation interval in timesteps, snapped to a positive multiple of
+        ``rollout_size``.
+
+    Raises:
+        ValueError: If any argument is < 1.
+    """
+    if eval_every_n_episodes < 1:
+        raise ValueError(
+            f"eval_every_n_episodes must be >= 1, got {eval_every_n_episodes}."
+        )
+    if episode_length < 1:
+        raise ValueError(f"episode_length must be >= 1, got {episode_length}.")
+    if rollout_size < 1:
+        raise ValueError(f"rollout_size must be >= 1, got {rollout_size}.")
+    raw_eval_freq = eval_every_n_episodes * episode_length
+    return max(rollout_size, round(raw_eval_freq / rollout_size) * rollout_size)
+
+
 def build_training_env(
     scenarios: tuple[str, ...],
     envs_per_scenario: int,
@@ -145,8 +176,17 @@ def main() -> None:
     )
 
     policy_kwargs = {"net_arch": {"pi": [256, 128], "vf": [256, 128]}}
-    num_episodes_to_train = 16000
+    n_steps = 2048
+    rollout_size = len(scenarios) * envs_per_scenario * n_steps
+    num_episodes_to_train = 16
+    eval_every_n_episodes = 4
+    eval_n_episodes = 2
     total_timesteps_estimate = num_episodes_to_train * episode_length
+    eval_freq = compute_eval_freq(
+        eval_every_n_episodes=eval_every_n_episodes,
+        episode_length=episode_length,
+        rollout_size=rollout_size,
+    )
 
     model = MaskablePPO(
         "MlpPolicy",
@@ -154,7 +194,7 @@ def main() -> None:
         policy_kwargs=policy_kwargs,
         verbose=1,
         learning_rate=linear_schedule(3e-4, 5e-6),
-        n_steps=2048,
+        n_steps=n_steps,
         batch_size=256,
         n_epochs=10,
         gamma=gamma,
@@ -172,8 +212,8 @@ def main() -> None:
     )
     validation_callback = ScenarioValidationCallback(
         scenarios=scenarios,
-        eval_freq=196_608,
-        n_episodes=100,
+        eval_freq=eval_freq,
+        n_episodes=eval_n_episodes,
         eval_seed=1001,
         best_model_path=MODEL_SAVE_PATH,
         best_vec_normalize_path=VEC_NORMALIZE_PATH,
