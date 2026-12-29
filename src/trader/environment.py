@@ -139,8 +139,10 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
             buy_above_last_sell_penalty: Non-negative shaping penalty subtracted
                 when buying at ``P_t > P_last_sell``.
             gbm_kwargs: Optional keyword arguments forwarded to
-                ``generate_gbm_regimes`` when ``crypto_prices`` is ``None`` and
-                ``gbm_scenarios`` is ``None``.
+                ``sample_gbm_scenario`` (e.g. ``dt``, ``duration_days``,
+                ``total_steps``) when ``gbm_scenarios`` is set, or to
+                ``generate_gbm_regimes`` otherwise when ``crypto_prices`` is
+                ``None``.
             gbm_scenarios: Optional sequence of preset names from
                 ``GBM_SCENARIOS`` sampled uniformly on initialization and on
                 every ``reset()`` when ``crypto_prices`` is ``None``.
@@ -236,16 +238,14 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
         self, seed: int | np.random.Generator | None = None
     ) -> np.ndarray:
         """Generate a dynamic GBM price trajectory from scenarios or gbm_kwargs."""
+        kwargs = (
+            {**self.gbm_kwargs, "seed": seed} if seed is not None else self.gbm_kwargs
+        )
         if self.gbm_scenarios is not None:
-            scenario_name, gbm_df = sample_gbm_scenario(self.gbm_scenarios, seed=seed)
+            scenario_name, gbm_df = sample_gbm_scenario(self.gbm_scenarios, **kwargs)
             self.current_scenario = scenario_name
         else:
             self.current_scenario = None
-            kwargs = (
-                {**self.gbm_kwargs, "seed": seed}
-                if seed is not None
-                else self.gbm_kwargs
-            )
             gbm_df = generate_gbm_regimes(**kwargs)
         return gbm_df["close_eur"].to_numpy(dtype=np.float64)
 

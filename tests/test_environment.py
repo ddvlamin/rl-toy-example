@@ -798,3 +798,19 @@ def test_reward_baseline_delta_and_vs_baseline_ratio() -> None:
     b1 = float(info_ratio_1["baseline_value"])
     v1 = float(info_ratio_1["portfolio_value"])
     assert r_ratio_1 == pytest.approx((v1 - b1) / b1, abs=1e-12)
+
+
+def test_gbm_scenarios_forwards_gbm_kwargs_for_minute_resolution() -> None:
+    """Verify gbm_kwargs (dt, duration_days) are forwarded when gbm_scenarios is set."""
+    from trader.random_walk import DT_MINUTE, MINUTES_PER_DAY
+
+    env = CryptoTraderEnv(
+        gbm_scenarios=("range_bound",),
+        gbm_kwargs={"dt": DT_MINUTE, "duration_days": 1.0},
+    )
+    assert env.crypto_prices.shape[0] == MINUTES_PER_DAY
+    assert env.current_scenario == "range_bound"
+
+    _, info = env.reset(seed=7)
+    assert env.crypto_prices.shape[0] == MINUTES_PER_DAY
+    assert info["scenario"] == "range_bound"

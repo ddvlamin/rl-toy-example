@@ -6,6 +6,7 @@ import logging
 import os
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from sb3_contrib import MaskablePPO
@@ -24,7 +25,7 @@ from trader.environment import (
     CryptoTraderEnv,
     success_vs_buy_and_hold,
 )
-from trader.random_walk import GBM_SCENARIOS
+from trader.random_walk import DT_MINUTE, GBM_SCENARIOS
 from trader.rewards import reward_step_excess_log_return
 
 logger = logging.getLogger(__name__)
@@ -57,6 +58,8 @@ def build_training_env(
     envs_per_scenario: int,
     log_dir: Path,
     gamma: float,
+    *,
+    gbm_kwargs: dict[str, Any] | None = None,
 ) -> tuple[VecNormalize, int]:
     """Create balanced multi-scenario parallel environments with reward normalization.
 
@@ -65,16 +68,21 @@ def build_training_env(
         envs_per_scenario: Number of parallel workers dedicated to each scenario.
         log_dir: Directory for per-worker ``Monitor`` CSV logs.
         gamma: Discount factor used by ``VecNormalize`` return variance tracking.
+        gbm_kwargs: Optional keyword arguments forwarded to ``CryptoTraderEnv``
+            for scenario generation (e.g. ``dt``, ``duration_days``).
 
     Returns:
         Tuple ``(vec_env, episode_length)``.
     """
+
     # Available reward_fn (trader.rewards): reward_realized_trade,
     # reward_step_excess_return, reward_step_excess_log_return,
     # reward_hybrid_terminal_excess, reward_baseline_delta, reward_vs_baseline_ratio
     # Available success_fn: success_vs_buy_and_hold, success_vs_gross_buy_and_hold,
     # success_vs_initial_balance
-    def make_env(scenario_name: str, worker_idx: int) -> Callable[[], Monitor[np.ndarray, int]]:
+    def make_env(
+        scenario_name: str, worker_idx: int
+    ) -> Callable[[], Monitor[np.ndarray, int]]:
         def _init() -> Monitor[np.ndarray, int]:
             base_env = CryptoTraderEnv(
                 initial_balance=1000.0,
@@ -85,6 +93,7 @@ def build_training_env(
                 below_target_penalty=0.0,
                 buy_above_last_sell_penalty=0.0,
                 holding_penalty=0.0,
+                gbm_kwargs=gbm_kwargs,
                 gbm_scenarios=(scenario_name,),
                 reward_fn=reward_step_excess_log_return,
                 success_fn=success_vs_buy_and_hold,
@@ -131,6 +140,7 @@ def main() -> None:
         envs_per_scenario=envs_per_scenario,
         log_dir=log_dir,
         gamma=gamma,
+        gbm_kwargs={"dt": DT_MINUTE, "duration_days": 365},
     )
 
     policy_kwargs = {"net_arch": {"pi": [256, 128], "vf": [256, 128]}}

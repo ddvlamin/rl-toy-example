@@ -56,3 +56,21 @@ def test_build_training_env_balances_scenarios_and_trains(tmp_path: Path) -> Non
     )
     model.learn(total_timesteps=32)
     env.close()
+
+
+def test_build_training_env_forwards_gbm_kwargs(tmp_path: Path) -> None:
+    """Verify build_training_env forwards gbm_kwargs (e.g. minute resolution)."""
+    from trader.random_walk import DT_MINUTE, MINUTES_PER_DAY
+
+    env, episode_length = build_training_env(
+        scenarios=("range_bound",),
+        envs_per_scenario=1,
+        log_dir=tmp_path,
+        gamma=0.995,
+        gbm_kwargs={"dt": DT_MINUTE, "duration_days": 1.0},
+    )
+    try:
+        start_step = int(env.get_attr("start_step")[0])
+        assert episode_length == MINUTES_PER_DAY - start_step - 1
+    finally:
+        env.close()
