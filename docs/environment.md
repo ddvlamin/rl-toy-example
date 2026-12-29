@@ -1,6 +1,6 @@
 # Trading Environment Specification
 
-This document provides a comprehensive technical reference for [`CryptoTraderEnv`](file:///workspace/src/trader/environment.py#L34), the reinforcement learning cryptocurrency trading environment located in [`src/trader/environment.py`](file:///workspace/src/trader/environment.py), along with the signal feature pipeline in [`src/trader/signals.py`](file:///workspace/src/trader/signals.py).
+This document provides a comprehensive technical reference for [`CryptoTraderEnv`](file:///workspace/src/trader/environment.py#L34), the reinforcement learning cryptocurrency trading environment located in [`src/trader/environment.py`](file:///workspace/src/trader/environment.py), along with the daily signal feature pipeline in [`src/trader/signals.py`](file:///workspace/src/trader/signals.py). For the 39-feature multi-scale pipeline used at minute/sub-daily resolution (`0 < dt < 1.0`), see [`docs/signals.md`](signals.md).
 
 ---
 

@@ -12,6 +12,7 @@ import gymnasium as gym
 import numpy as np
 
 from trader.random_walk import (
+    DT_DAILY,
     GBM_SCENARIOS,
     generate_gbm_regimes,
     sample_gbm_scenario,
@@ -116,6 +117,7 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
         reward_fn: RewardFn = reward_realized_trade,
         success_fn: SuccessFn = success_vs_buy_and_hold,
         include_sunk_cost_features: bool = False,
+        dt: float | None = None,
     ) -> None:
         """Initialize the trading environment and precompute price signal features.
 
@@ -154,6 +156,10 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
                 features (``unrealized_pnl``, ``rel_to_last_sell``,
                 ``holding_steps_norm``) after ``position``. Defaults to ``False``
                 so a fee-only mark-to-market MDP observes only binary ``position``.
+            dt: Optional time step size in days forwarded to
+                ``compute_stationary_price_features``. When ``None``, uses
+                ``gbm_kwargs["dt"]`` if dynamic GBM generation is enabled and
+                ``"dt"`` is present, otherwise defaults to ``DT_DAILY`` (``1.0``).
         """
         super().__init__()
 
@@ -200,6 +206,12 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
         self.current_scenario: str | None = None
         self._configured_max_holding_steps: int | None = max_holding_steps
         self.include_sunk_cost_features: bool = bool(include_sunk_cost_features)
+        if dt is not None:
+            self.dt: float = float(dt)
+        elif self._use_dynamic_gbm and "dt" in self.gbm_kwargs:
+            self.dt = float(self.gbm_kwargs["dt"])
+        else:
+            self.dt = DT_DAILY
         self.reward_fn: RewardFn = reward_fn
         self.success_fn: SuccessFn = success_fn
 
@@ -256,6 +268,7 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
                 crypto_prices,
                 log_ret_window=self.log_ret_window,
                 zscore_window=self.zscore_window,
+                dt=self.dt,
             )
         )
         prices_arr = np.asarray(crypto_prices, dtype=np.float64)
