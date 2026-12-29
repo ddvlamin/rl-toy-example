@@ -7,6 +7,9 @@ from collections.abc import Sequence
 
 import numpy as np
 import pandas as pd
+from numpy.lib.stride_tricks import sliding_window_view
+
+from trader.random_walk import DT_DAILY, DT_MINUTE, MINUTES_PER_DAY
 
 EPSILON: float = 1e-8
 VR_LAG: int = 5
@@ -19,13 +22,14 @@ SMA_LONG_WINDOW: int = 50
 PULLBACK_WINDOW: int = 20
 PULLBACK_MEAN_WINDOW: int = 30
 FAST_REGIME_WINDOW: int = 20
+_MIN_MULTISCALE_DT: float = 1.0 / 86_400.0
 
-# Multi-scale calendar horizons (in days) used when dt < 1.0 (e.g., 1-minute data).
+# Multi-scale calendar horizons (in days) used for minute/sub-minute dt.
 # See docs/signals.md for design rationale, scaling math, and causality guarantees.
 _MULTISCALE_RETURN_HORIZONS_DAYS: tuple[tuple[str, float], ...] = (
-    ("1m", 1.0 / 1440.0),
-    ("5m", 5.0 / 1440.0),
-    ("15m", 15.0 / 1440.0),
+    ("1m", DT_MINUTE),
+    ("5m", 5.0 / MINUTES_PER_DAY),
+    ("15m", 15.0 / MINUTES_PER_DAY),
     ("1h", 1.0 / 24.0),
     ("4h", 4.0 / 24.0),
     ("1d", 1.0),
@@ -54,19 +58,19 @@ _MULTISCALE_EMA_CROSSES: tuple[tuple[str, str], ...] = (
     ("1w", "2w"),
 )
 _MULTISCALE_VR_SPECS_DAYS: tuple[tuple[str, float, float], ...] = (
-    ("15m_1d", 15.0 / 1440.0, 1.0),
+    ("15m_1d", 15.0 / MINUTES_PER_DAY, 1.0),
     ("4h_1w", 4.0 / 24.0, 7.0),
     ("1d_2w", 1.0, 14.0),
 )
 _MULTISCALE_AUTOCORR_SPECS_DAYS: tuple[tuple[str, float, float], ...] = (
-    ("15m_1d", 15.0 / 1440.0, 1.0),
+    ("15m_1d", 15.0 / MINUTES_PER_DAY, 1.0),
     ("1h_1w", 1.0 / 24.0, 7.0),
     ("1d_2w", 1.0, 14.0),
 )
-_MULTISCALE_PULLBACK_SPECS_DAYS: tuple[tuple[str, float, float], ...] = (
-    ("4h", 4.0 / 24.0, 4.0 / 24.0),
-    ("1d", 1.0, 1.0),
-    ("1w", 7.0, 7.0),
+_MULTISCALE_PULLBACK_SPECS_DAYS: tuple[tuple[str, float], ...] = (
+    ("4h", 4.0 / 24.0),
+    ("1d", 1.0),
+    ("1w", 7.0),
 )
 
 
@@ -101,8 +105,23 @@ def _validate_price_inputs(
             f"zscore_window ({zscore_window}) must be >= "
             f"log_ret_window ({log_ret_window})."
         )
-    if not math.isfinite(dt) or not (0.0 < dt <= 1.0):
-        raise ValueError(f"dt must be finite and in (0, 1.0], got {dt}.")
+    if isinstance(dt, (bool, np.bool_)) or not isinstance(
+        dt, (int, float, np.integer, np.floating)
+    ):
+        raise ValueError(  # noqa: TRY004
+            f"dt must be a real number (not bool), got {type(dt).__name__}."
+        )
+    dt_val = float(dt)
+    if (
+        not math.isfinite(dt_val)
+        or dt_val <= 0.0
+        or dt_val > DT_DAILY
+        or (dt_val != DT_DAILY and not (_MIN_MULTISCALE_DT <= dt_val <= DT_MINUTE))
+    ):
+        raise ValueError(
+            f"Unsupported dt={dt}. Supported resolutions are daily (dt == 1.0) "
+            "or minute/sub-minute (1/86400 <= dt <= 1/1440)."
+        )
 
     prices_arr = np.asarray(prices, dtype=np.float64)
     if prices_arr.ndim != 1 or prices_arr.size == 0:
@@ -190,17 +209,24 @@ def _compute_rolling_return_moments(
     return roll_mean, roll_std, roll_var
 
 
-def _compute_log_return_stats(
+def _compute_log_prices_and_returns(
     prices_arr: np.ndarray,
-    zscore_window: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Compute log prices, 1-step log returns, and trailing W-step moments."""
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute log prices and 1-step log returns (with leading NaN)."""
     n = prices_arr.shape[0]
     log_prices = np.log(prices_arr)
     log_ret = np.full(n, np.nan, dtype=np.float64)
     if n > 1:
         log_ret[1:] = np.diff(log_prices)
+    return log_prices, log_ret
 
+
+def _compute_log_return_stats(
+    prices_arr: np.ndarray,
+    zscore_window: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute log prices, 1-step log returns, and trailing W-step moments."""
+    log_prices, log_ret = _compute_log_prices_and_returns(prices_arr)
     roll_mean, roll_std, roll_var = _compute_rolling_return_moments(
         log_ret, window=zscore_window
     )
@@ -217,9 +243,9 @@ def _compute_normalized_log_returns(
     n = log_ret.shape[0]
     r_window = np.full((n, log_ret_window), np.nan, dtype=np.float64)
     if n >= log_ret_window:
-        valid_len = n - log_ret_window + 1
-        for col in range(log_ret_window):
-            r_window[log_ret_window - 1 :, col] = log_ret[col : col + valid_len]
+        r_window[log_ret_window - 1 :] = sliding_window_view(
+            log_ret, window_shape=log_ret_window
+        )
 
     return (r_window - roll_mean[:, np.newaxis]) / (roll_std[:, np.newaxis] + EPSILON)
 
@@ -256,6 +282,38 @@ def _compute_expanding_variance(values: np.ndarray) -> np.ndarray:
     return np.maximum(raw, 0.0)
 
 
+def _compute_expanding_return_variance(log_ret: np.ndarray) -> np.ndarray:
+    """Compute O(N) causal expanding sample variance of 1-step log returns."""
+    exp_var_1 = np.full(log_ret.shape[0], np.nan, dtype=np.float64)
+    if log_ret.shape[0] > 2:
+        exp_var_1[1:] = _compute_expanding_variance(log_ret[1:])
+    return exp_var_1
+
+
+def _lagged_return_pairs(
+    log_prices: np.ndarray,
+    lag: int,
+) -> tuple[pd.Series, pd.Series]:
+    """Build consecutive non-overlapping lag-q log return series (u, v)."""
+    r_q = log_prices[lag:] - log_prices[:-lag]
+    return (
+        pd.Series(r_q[:-lag], dtype=np.float64),
+        pd.Series(r_q[lag:], dtype=np.float64),
+    )
+
+
+def _clipped_pearson_corr(
+    cov: np.ndarray,
+    var_u: np.ndarray,
+    var_v: np.ndarray,
+    eps: float | np.ndarray,
+) -> np.ndarray:
+    """Compute epsilon-stabilized Pearson correlation clipped to [-1, 1]."""
+    safe_var_u = np.maximum(var_u, 0.0)
+    safe_var_v = np.maximum(var_v, 0.0)
+    return np.clip(cov / (np.sqrt(safe_var_u * safe_var_v) + eps), -1.0, 1.0)
+
+
 def _compute_rolling_autocorr(
     log_prices: np.ndarray,
     window: int,
@@ -267,25 +325,16 @@ def _compute_rolling_autocorr(
     pair_count = max(window - 2 * lag + 1, 2)
     first_valid = 2 * lag + pair_count - 1
     if n > first_valid:
-        r_q = log_prices[lag:] - log_prices[:-lag]
-        u = pd.Series(r_q[:-lag], dtype=np.float64)
-        v = pd.Series(r_q[lag:], dtype=np.float64)
-        cov = u.rolling(window=pair_count, min_periods=pair_count).cov(v)
-        var_u = np.maximum(
-            u.rolling(window=pair_count, min_periods=pair_count)
-            .var(ddof=1)
-            .to_numpy(dtype=np.float64),
-            0.0,
-        )
-        var_v = np.maximum(
-            v.rolling(window=pair_count, min_periods=pair_count)
-            .var(ddof=1)
-            .to_numpy(dtype=np.float64),
-            0.0,
-        )
+        u, v = _lagged_return_pairs(log_prices, lag)
+        u_win = u.rolling(window=pair_count, min_periods=pair_count)
+        v_win = v.rolling(window=pair_count, min_periods=pair_count)
         eps = VR_EPSILON / max(pair_count - 1, 1)
-        corr = cov.to_numpy(dtype=np.float64) / (np.sqrt(var_u * var_v) + eps)
-        result[2 * lag :] = np.clip(corr, -1.0, 1.0)
+        result[2 * lag :] = _clipped_pearson_corr(
+            u_win.cov(v).to_numpy(dtype=np.float64),
+            u_win.var(ddof=1).to_numpy(dtype=np.float64),
+            v_win.var(ddof=1).to_numpy(dtype=np.float64),
+            eps=eps,
+        )
     return result, first_valid
 
 
@@ -298,18 +347,17 @@ def _compute_expanding_autocorr(
     result = np.full(n, np.nan, dtype=np.float64)
     first_valid = 2 * lag + 1
     if n > first_valid:
-        r_q = log_prices[lag:] - log_prices[:-lag]
-        u = pd.Series(r_q[:-lag], dtype=np.float64)
-        v = pd.Series(r_q[lag:], dtype=np.float64)
-        cov = u.expanding(min_periods=2).cov(v).to_numpy(dtype=np.float64)
-        var_u = np.maximum(
-            u.expanding(min_periods=2).var(ddof=1).to_numpy(dtype=np.float64), 0.0
+        u, v = _lagged_return_pairs(log_prices, lag)
+        u_win = u.expanding(min_periods=2)
+        v_win = v.expanding(min_periods=2)
+        counts = np.arange(1, len(u) + 1, dtype=np.float64)
+        eps = VR_EPSILON / np.maximum(counts - 1.0, 1.0)
+        result[2 * lag :] = _clipped_pearson_corr(
+            u_win.cov(v).to_numpy(dtype=np.float64),
+            u_win.var(ddof=1).to_numpy(dtype=np.float64),
+            v_win.var(ddof=1).to_numpy(dtype=np.float64),
+            eps=eps,
         )
-        var_v = np.maximum(
-            v.expanding(min_periods=2).var(ddof=1).to_numpy(dtype=np.float64), 0.0
-        )
-        corr = cov / (np.sqrt(var_u * var_v) + VR_EPSILON)
-        result[2 * lag :] = np.clip(corr, -1.0, 1.0)
     return result, first_valid
 
 
@@ -413,9 +461,7 @@ def _compute_daily_features(
     )
     drift_to_noise_20 = np.clip(roll_mean_20 / (roll_std_20 + EPSILON), -1.0, 1.0)
 
-    exp_var_1 = np.full(prices_arr.shape[0], np.nan, dtype=np.float64)
-    if prices_arr.shape[0] > 2:
-        exp_var_1[1:] = _compute_expanding_variance(log_ret[1:])
+    exp_var_1 = _compute_expanding_return_variance(log_ret)
     exp_std = np.sqrt(exp_var_1)
     autocorr_1, ac_first = _compute_rolling_autocorr(
         log_prices, window=zscore_window, lag=1
@@ -487,7 +533,7 @@ def _compute_multiscale_features(
     prices_arr: np.ndarray,
     dt: float,
 ) -> tuple[np.ndarray, list[str], int]:
-    """Compute O(N) multi-scale stationary features for sub-daily resolution (dt < 1)."""
+    """Compute O(N) multi-scale stationary features for minute/sub-minute dt."""
     n = prices_arr.shape[0]
     inv_dt = 1.0 / dt
     sqrt_inv_dt = math.sqrt(inv_dt)
@@ -497,10 +543,7 @@ def _compute_multiscale_features(
     w_1w = _steps_for_days(7.0, dt, minimum=2)
     w_2w = _steps_for_days(14.0, dt, minimum=2)
 
-    log_prices = np.log(prices_arr)
-    log_ret = np.full(n, np.nan, dtype=np.float64)
-    if n > 1:
-        log_ret[1:] = np.diff(log_prices)
+    log_prices, log_ret = _compute_log_prices_and_returns(prices_arr)
 
     # Reuse 1-step rolling moments across returns, drift-to-noise, vol, and VR.
     _, std_1h, _ = _compute_rolling_return_moments(log_ret, window=w_1h)
@@ -508,14 +551,12 @@ def _compute_multiscale_features(
     mean_1w, std_1w, var_1w = _compute_rolling_return_moments(log_ret, window=w_1w)
     mean_2w, std_2w, var_2w = _compute_rolling_return_moments(log_ret, window=w_2w)
     moments_by_window = {
-        w_1d: (mean_1d, std_1d, var_1d),
-        w_1w: (mean_1w, std_1w, var_1w),
-        w_2w: (mean_2w, std_2w, var_2w),
+        "1d": (mean_1d, std_1d, var_1d),
+        "1w": (mean_1w, std_1w, var_1w),
+        "2w": (mean_2w, std_2w, var_2w),
     }
 
-    exp_var_1 = np.full(n, np.nan, dtype=np.float64)
-    if n > 2:
-        exp_var_1[1:] = _compute_expanding_variance(log_ret[1:])
+    exp_var_1 = _compute_expanding_return_variance(log_ret)
     exp_vol = np.sqrt(exp_var_1) * sqrt_inv_dt
 
     columns: list[np.ndarray] = []
@@ -567,7 +608,8 @@ def _compute_multiscale_features(
     for label, lag_days, win_days in _MULTISCALE_VR_SPECS_DAYS:
         vr_lag = _steps_for_days(lag_days, dt, minimum=1)
         vr_win = _steps_for_days(win_days, dt, minimum=2)
-        _, _, var_1_win = moments_by_window[vr_win]
+        win_label = label.split("_", maxsplit=1)[1]
+        _, _, var_1_win = moments_by_window[win_label]
         vr_col, vr_first = _compute_log_variance_ratio(
             log_prices, var_1_win, window=vr_win, lag=vr_lag
         )
@@ -582,11 +624,7 @@ def _compute_multiscale_features(
     warmup_candidates.append(w_1d + 1)
 
     # 6. Multi-scale dailyized drift-to-noise ratios (granularity-invariant).
-    for label, roll_mean, roll_std in (
-        ("1d", mean_1d, std_1d),
-        ("1w", mean_1w, std_1w),
-        ("2w", mean_2w, std_2w),
-    ):
+    for label, (roll_mean, roll_std, _) in moments_by_window.items():
         dtn = np.clip(
             (roll_mean * inv_dt) / (roll_std * sqrt_inv_dt + EPSILON), -1.0, 1.0
         )
@@ -621,11 +659,10 @@ def _compute_multiscale_features(
     warmup_candidates.append(exp_ac_first)
 
     # 9. Multi-scale mean fractional pullback from rolling peak.
-    for label, pb_days, mean_days in _MULTISCALE_PULLBACK_SPECS_DAYS:
-        pb_win = _steps_for_days(pb_days, dt, minimum=1)
-        pb_mean_win = _steps_for_days(mean_days, dt, minimum=1)
+    for label, days in _MULTISCALE_PULLBACK_SPECS_DAYS:
+        pb_win = _steps_for_days(days, dt, minimum=1)
         pb_col, pb_first = _compute_mean_pullback(
-            prices_arr, pullback_window=pb_win, mean_window=pb_mean_win
+            prices_arr, pullback_window=pb_win, mean_window=pb_win
         )
         columns.append(pb_col)
         feature_names.append(f"mean_pullback_{label}")
@@ -641,7 +678,7 @@ def compute_stationary_price_features(
     log_ret_window: int = 10,
     zscore_window: int = 60,
     *,
-    dt: float = 1.0,
+    dt: float = DT_DAILY,
 ) -> tuple[np.ndarray, list[str], int]:
     """Compute causal, stationary technical features from a 1D price signal.
 
@@ -649,13 +686,13 @@ def compute_stationary_price_features(
     feature vector of length ``log_ret_window + 16`` using bar-count windows
     ``log_ret_window`` and ``zscore_window`` for full backwards compatibility.
 
-    When ``0.0 < dt < 1.0`` (e.g., ``dt = 1 / 1440`` for 1-minute data),
-    computes a 39-feature multi-scale vector spanning minutes, hours, days, and
-    weeks (up to 14 days warmup = 20,160 steps at 1-minute resolution). All
-    rolling and expanding statistics run in O(N) time via vectorized pandas
-    Cython primitives. In multi-scale mode, ``log_ret_window`` and
-    ``zscore_window`` are still validated but superseded by the calendar
-    horizons documented in ``docs/signals.md``.
+    When ``1/86400 <= dt <= 1/1440`` (minute or sub-minute resolution, e.g.,
+    ``dt = 1 / 1440`` for 1-minute data), computes a 39-feature multi-scale
+    vector spanning minutes, hours, days, and weeks (up to 14 days warmup =
+    20,160 steps at 1-minute resolution). All rolling and expanding statistics
+    run in O(N) time via vectorized pandas Cython primitives. In multi-scale
+    mode, ``log_ret_window`` and ``zscore_window`` are still validated but
+    superseded by the calendar horizons documented in ``docs/signals.md``.
 
     Args:
         prices: Strictly positive, finite 1D sequence of asset prices.
@@ -663,7 +700,8 @@ def compute_stationary_price_features(
         zscore_window: Trailing estimation window ``W`` (``W >= k``) for daily
             log-return Z-score, ``log_vr_5``, ``drift_to_noise``, ``roll_std``,
             and ``autocorr_1``.
-        dt: Time step size in days in ``(0, 1.0]``. Defaults to ``1.0`` (daily).
+        dt: Time step size in days: ``1.0`` (daily) or ``1/86400 <= dt <= 1/1440``
+            (minute/sub-minute). Defaults to ``DT_DAILY`` (``1.0``).
 
     Returns:
         A tuple ``(feature_matrix, feature_names, start_step)`` where warmup
@@ -671,13 +709,14 @@ def compute_stationary_price_features(
         guaranteed finite.
     """
     prices_arr = _validate_price_inputs(prices, log_ret_window, zscore_window, dt=dt)
-    if dt == 1.0:
+    dt_val = float(dt)
+    if dt_val == DT_DAILY:
         return _compute_daily_features(
             prices_arr,
             log_ret_window=log_ret_window,
             zscore_window=zscore_window,
         )
-    return _compute_multiscale_features(prices_arr, dt=dt)
+    return _compute_multiscale_features(prices_arr, dt=dt_val)
 
 
 def build_stationary_features(
@@ -686,7 +725,7 @@ def build_stationary_features(
     log_ret_window: int = 10,
     zscore_window: int = 60,
     *,
-    dt: float = 1.0,
+    dt: float = DT_DAILY,
 ) -> pd.DataFrame:
     """Build stationary, zero-centered price features as a clean DataFrame.
 
@@ -695,7 +734,8 @@ def build_stationary_features(
         price_col: Name of the column containing strictly positive prices.
         log_ret_window: Lookback horizon ``k`` for daily rolling log returns.
         zscore_window: Trailing estimation window ``W`` (``W >= k``) for daily mode.
-        dt: Time step size in days in ``(0, 1.0]``. Defaults to ``1.0`` (daily).
+        dt: Time step size in days: ``1.0`` (daily) or ``1/86400 <= dt <= 1/1440``
+            (minute/sub-minute). Defaults to ``DT_DAILY`` (``1.0``).
 
     Returns:
         DataFrame indexed like ``df`` with warmup ``NaN`` rows dropped.

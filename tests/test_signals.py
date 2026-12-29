@@ -589,17 +589,39 @@ def test_minute_multiscale_exact_math_and_bounds() -> None:
     expected_exp_ac = float(np.corrcoef(r_1d_all[:-w_1d], r_1d_all[w_1d:])[0, 1])
     assert row["exp_autocorr_1d"] == pytest.approx(expected_exp_ac, abs=1e-6)
 
-    # Pullback check on 4h window (240 bars)
-    pb_win = 240
-    pb_vals = [
-        (float(np.max(prices[tau - pb_win + 1 : tau + 1])) - prices[tau])
-        / (float(np.max(prices[tau - pb_win + 1 : tau + 1])) + 1e-8)
-        for tau in range(t - pb_win + 1, t + 1)
-    ]
-    assert row["mean_pullback_4h"] == pytest.approx(float(np.mean(pb_vals)), abs=1e-11)
+    # Mean pullback checks on 4h (240), 1d (1440), and 1w (10080) windows
+    for label, pb_win in (("4h", 240), ("1d", w_1d), ("1w", w_1w)):
+        pb_slice = pd.Series(prices[t - 2 * pb_win + 2 : t + 1], dtype=np.float64)
+        peaks = pb_slice.rolling(pb_win).max().to_numpy()[pb_win - 1 :]
+        p_tail = prices[t - pb_win + 1 : t + 1]
+        expected_pb = float(np.mean((peaks - p_tail) / (peaks + 1e-8)))
+        assert row[f"mean_pullback_{label}"] == pytest.approx(expected_pb, abs=1e-11)
 
     # Exponentially weighted moving averages (exact span & cross verification)
     p_series = pd.Series(prices, dtype=np.float64)
+
+    # Zero-centered Wilder RSI across 1h, 1d, and 14d windows
+    delta = p_series.diff()
+    gain = delta.clip(lower=0.0)
+    loss = -delta.clip(upper=0.0)
+    for label, win in (("1h", w_1h), ("1d", w_1d), ("14d", w_2w)):
+        avg_g = float(
+            gain.ewm(alpha=1.0 / win, min_periods=win, adjust=False).mean().iloc[t]
+        )
+        avg_l = float(
+            loss.ewm(alpha=1.0 / win, min_periods=win, adjust=False).mean().iloc[t]
+        )
+        rs = avg_g / (avg_l + 1e-8)
+        expected_rsi = (100.0 - (100.0 / (1.0 + rs))) / 100.0 - 0.5
+        assert row[f"rsi_{label}_centered"] == pytest.approx(expected_rsi, abs=1e-11)
+
+    # Zero-centered Bollinger %B across 1h, 1d, and 1w windows
+    for label, win in (("1h", w_1h), ("1d", w_1d), ("1w", w_1w)):
+        win_prices = prices[t - win + 1 : t + 1]
+        sma = float(np.mean(win_prices))
+        std = float(np.std(win_prices, ddof=1))
+        expected_bb = (prices[t] - (sma - 2.0 * std)) / (4.0 * std + 1e-8) - 0.5
+        assert row[f"bb_pct_b_{label}"] == pytest.approx(expected_bb, abs=1e-9)
     ema_1h = float(
         p_series.ewm(span=w_1h, min_periods=w_1h, adjust=False).mean().iloc[t]
     )
@@ -689,7 +711,11 @@ def test_minute_multiscale_causality_stationarity_and_flat_stability() -> None:
     zero_cols = [
         col for col in flat_feat.columns if not col.startswith(("rsi_", "bb_pct_b_"))
     ]
+    neg_half_cols = [
+        col for col in flat_feat.columns if col.startswith(("rsi_", "bb_pct_b_"))
+    ]
     np.testing.assert_allclose(flat_feat[zero_cols].to_numpy(), 0.0, atol=1e-6)
+    np.testing.assert_allclose(flat_feat[neg_half_cols].to_numpy(), -0.5, atol=1e-6)
 
 
 def test_minute_multiscale_rolling_numerical_stability_after_spike() -> None:
@@ -720,26 +746,73 @@ def test_minute_multiscale_rolling_numerical_stability_after_spike() -> None:
     )
 
 
-def test_minute_multiscale_short_slice_and_subdaily_dt() -> None:
-    """Verify short minute slices return empty DataFrame and hourly dt works."""
+def test_daily_exp_autocorr_1_low_volatility_epsilon_scaling() -> None:
+    """Verify exp_autocorr_1 scales VR_EPSILON by (counts - 1) at low volatility."""
+    n = 100
+    steps = np.array([1e-6 if i % 2 == 0 else -1e-6 for i in range(n - 1)])
+    prices = 100.0 * np.exp(np.concatenate([[0.0], np.cumsum(steps)]))
+    features = build_stationary_features(
+        pd.DataFrame({"close": prices}), log_ret_window=10, zscore_window=60
+    )
+
+    # Exact legacy df7f999 sum-of-squares formula with unscaled VR_EPSILON
+    log_ret = np.diff(np.log(prices))
+    u = log_ret[:-1]
+    v = log_ret[1:]
+    du = u - u[0]
+    dv = v - v[0]
+    counts = np.arange(1, u.shape[0] + 1, dtype=np.float64)
+    su = np.cumsum(du)
+    sv = np.cumsum(dv)
+    su2 = np.cumsum(du * du)
+    sv2 = np.cumsum(dv * dv)
+    suv = np.cumsum(du * dv)
+    cov_num = suv[1:] - (su[1:] * sv[1:]) / counts[1:]
+    var_u = np.maximum(su2[1:] - (su[1:] * su[1:]) / counts[1:], 0.0)
+    var_v = np.maximum(sv2[1:] - (sv[1:] * sv[1:]) / counts[1:], 0.0)
+    expected = np.clip(cov_num / (np.sqrt(var_u * var_v) + 1e-12), -1.0, 1.0)
+
+    actual = features["exp_autocorr_1"].to_numpy()
+    expected_slice = expected[60 - 3 :]
+    np.testing.assert_allclose(actual, expected_slice, rtol=0.0, atol=1e-12)
+    # Without (counts - 1) scaling, low-vol correlation shrinks toward -0.5
+    assert actual[-1] < -0.95
+
+
+def test_minute_multiscale_short_slice() -> None:
+    """Verify short minute slices return empty DataFrame and DT_MINUTE works cleanly."""
     short_df = _sample_minute_price_df(days=1, seed=3)
     empty_feat = build_stationary_features(short_df, dt=DT_MINUTE)
     assert empty_feat.empty
 
-    hourly_n = 20 * 24
-    rng = np.random.default_rng(8)
-    hourly_prices = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.004, size=hourly_n)))
+    valid_df = _sample_minute_price_df(days=15, seed=8)
     mat, names, start_step = compute_stationary_price_features(
-        hourly_prices, dt=1.0 / 24.0
+        valid_df["close"].to_numpy(dtype=np.float64), dt=DT_MINUTE
     )
     assert len(names) == 39
-    assert start_step == 14 * 24
+    assert start_step == 14 * MINUTES_PER_DAY
     assert np.all(np.isfinite(mat[start_step:]))
 
 
-@pytest.mark.parametrize("bad_dt", [0.0, -0.01, 1.5, float("nan"), float("inf")])
-def test_invalid_dt_raises_value_error(bad_dt: float) -> None:
-    """Verify invalid dt values raise ValueError."""
+@pytest.mark.parametrize(
+    "bad_dt",
+    [
+        0.0,
+        -0.01,
+        1.5,
+        float("nan"),
+        float("inf"),
+        1.0 / 24.0,
+        0.5,
+        0.99,
+        1e-12,
+        True,
+        False,
+        "1.0",
+    ],
+)
+def test_invalid_dt_raises_value_error(bad_dt: object) -> None:
+    """Verify invalid and unsupported intermediate dt values raise ValueError."""
     prices = np.linspace(100.0, 120.0, 80)
     with pytest.raises(ValueError, match="dt"):
-        compute_stationary_price_features(prices, dt=bad_dt)
+        compute_stationary_price_features(prices, dt=bad_dt)  # type: ignore[arg-type]

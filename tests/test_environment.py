@@ -835,3 +835,27 @@ def test_gbm_scenarios_forwards_gbm_kwargs_for_minute_resolution() -> None:
             gbm_scenarios=("range_bound",),
             gbm_kwargs={"dt": DT_MINUTE, "duration_days": 1.0},
         )
+
+
+def test_env_explicit_dt_overrides_gbm_kwargs_and_rejects_invalid_dt() -> None:
+    """Verify explicit dt overrides gbm_kwargs['dt'] and rejects bool/non-numeric."""
+    from trader.random_walk import DT_DAILY, DT_MINUTE
+
+    env = CryptoTraderEnv(
+        gbm_scenarios=("range_bound",),
+        gbm_kwargs={"dt": DT_MINUTE, "duration_days": 1.0},
+        dt=DT_DAILY,
+    )
+    assert env.dt == DT_DAILY
+    assert env.start_step == 60
+    assert env.observation_space.shape == (27,)
+    assert "norm_log_ret" in env.feature_names
+
+    for bad_dt in (True, False, "1.0"):
+        with pytest.raises(ValueError, match="dt"):
+            CryptoTraderEnv(crypto_prices=_make_prices(100), dt=bad_dt)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="dt"):
+            CryptoTraderEnv(
+                gbm_scenarios=("range_bound",),
+                gbm_kwargs={"dt": bad_dt, "duration_days": 1.0},
+            )

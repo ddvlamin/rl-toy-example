@@ -207,11 +207,18 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
         self._configured_max_holding_steps: int | None = max_holding_steps
         self.include_sunk_cost_features: bool = bool(include_sunk_cost_features)
         if dt is not None:
-            self.dt: float = float(dt)
+            raw_dt: Any = dt
         elif self._use_dynamic_gbm and "dt" in self.gbm_kwargs:
-            self.dt = float(self.gbm_kwargs["dt"])
+            raw_dt = self.gbm_kwargs["dt"]
         else:
-            self.dt = DT_DAILY
+            raw_dt = DT_DAILY
+        if isinstance(raw_dt, (bool, np.bool_)) or not isinstance(
+            raw_dt, (int, float, np.integer, np.floating)
+        ):
+            raise ValueError(  # noqa: TRY004
+                f"dt must be a real number (not bool), got {type(raw_dt).__name__}."
+            )
+        self.dt: float = float(raw_dt)
         self.reward_fn: RewardFn = reward_fn
         self.success_fn: SuccessFn = success_fn
 

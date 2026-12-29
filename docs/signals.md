@@ -1,6 +1,6 @@
 # Multi-Scale Causal Feature Engineering (`signals.py`)
 
-This document specifies the stationary, strictly causal feature engineering pipeline in [`src/trader/signals.py`](../src/trader/signals.py) for both daily (`dt = 1.0`) and sub-daily / minute-resolution (`0 < dt < 1.0`, e.g. `DT_MINUTE = 1 / 1440`) price series.
+This document specifies the stationary, strictly causal feature engineering pipeline in [`src/trader/signals.py`](../src/trader/signals.py) for both daily (`dt == 1.0`) and minute/sub-minute (`1/86400 <= dt <= 1/1440`, e.g. `DT_MINUTE = 1 / 1440`) price series. Unsupported intermediate values (`1/1440 < dt < 1.0`) and sub-second values (`dt < 1/86400`) raise `ValueError`.
 
 ---
 
@@ -18,7 +18,7 @@ When `dt == 1.0` (the default), the legacy daily schema (`log_ret_window + 16` f
 
 ---
 
-## 2. Multi-Scale Feature Specification (`0 < dt < 1.0`)
+## 2. Multi-Scale Feature Specification (`1/86400 <= dt <= 1/1440`)
 
 Calendar horizons $h_{\text{days}}$ are converted to integer bar counts via `max(minimum, round(h_days / dt))`. At `dt = DT_MINUTE = 1/1440`, the exact bar counts are: `1m = 1`, `5m = 5`, `15m = 15`, `1h = 60`, `4h = 240`, `1d = 1,440`, `1w = 10,080`, `2w = 20,160`.
 
@@ -43,7 +43,8 @@ Let $P_t > 0$, $\ell_t = \ln P_t$, $r_t = \ell_t - \ell_{t-1}$, $r^{(q)}_t = \el
 - Every rolling/EMA/EWM feature requires its **full** calendar lookback before becoming valid (no truncated fake windows disguised as 2-week signals).
 - At `dt = DT_MINUTE`, `start_step = 20,160` bars (**14.0 days** = **3.84%** of a 525,600-step year, leaving **505,440** tradable steps = 351 days).
 - `CryptoTraderEnv` raises `ValueError` if a series length is $\le \text{start\_step} + 1$.
-- `CryptoTraderEnv` automatically forwards `gbm_kwargs["dt"]` when generating dynamic GBM paths, and also accepts an explicit `dt=...` keyword argument for precomputed price arrays.
+- `CryptoTraderEnv` automatically forwards `gbm_kwargs["dt"]` when generating dynamic GBM paths, and also accepts an explicit `dt=...` keyword argument (which overrides `gbm_kwargs["dt"]`).
+- In multi-scale mode, `log_ret_window` and `zscore_window` are still validated for input safety, but are unused (superseded by the fixed calendar horizons above).
 
 ---
 
@@ -51,7 +52,7 @@ Let $P_t > 0$, $\ell_t = \ln P_t$, $r_t = \ell_t - \ell_{t-1}$, $r^{(q)}_t = \el
 
 - **Strict causality (zero lookahead leakage):** Every operator (`diff`, shift `lag`, `rolling(min_periods=W)`, `expanding(min_periods=2)`, `ewm(adjust=False)`) depends strictly on prices at indices $\le t$. Verified by unit tests proving mutating `prices[cutoff:]` by $1000\times$ leaves every row at $t < \text{cutoff}$ unchanged (`atol=1e-12`).
 - **Price-level stationarity:** Every feature depends exclusively on log returns, return variances/correlations, or dimensionless price ratios. Verified by unit tests multiplying prices by $500\times$ (`rtol=1e-5, atol=1e-5`).
-- **Flat-series safety:** Denominators use `EPSILON = 1e-8` / `VR_EPSILON = 1e-12` (scaled by `pair_count - 1` for rolling autocorrelation), guaranteeing strictly finite values on constant price series.
+- **Flat-series safety:** Denominators use `EPSILON = 1e-8` / `VR_EPSILON = 1e-12` (scaled by `pair_count - 1` for rolling autocorrelation and `counts - 1` for expanding autocorrelation), guaranteeing strictly finite values on constant price series. On flat prices, zero-centered RSI and Bollinger `%B` output `-0.5` (because `0 / (0 + EPSILON) = 0`), while return, trend, volatility, variance-ratio, autocorrelation, and pullback features output `0.0`.
 - **No catastrophic cancellation:** Rolling means, variances, covariances, and maxima use `pandas`'s Cython online rolling engine rather than naive `cumsum(x^2) - cumsum(x)^2 / W`. Verified by a $1000\times$ step-jump recovery test confirming finite-window features agree with a clean post-jump slice to `rtol=1e-9, atol=1e-9`.
 
 ---
@@ -61,8 +62,8 @@ Let $P_t > 0$, $\ell_t = \ln P_t$, $r_t = \ell_t - \ell_{t-1}$, $r^{(q)}_t = \el
 Measured on `sample_gbm_scenario(("steady_grind",), seed=42, dt=DT_MINUTE, duration_days=365)` (pandas 2.3.3, numpy 2.4.2):
 
 - **Wall-clock time:** **~692.5 ms** for all 39 features over 525,600 bars.
-- **Feature matrix footprint:** **156.4 MB** (`float64`) during computation; **78.2 MB** (`float32`) stored in `CryptoTraderEnv.price_features` per ADR-0001 `IMP-002`.
-- **Peak traced allocation:** **~385.0 MB** (transient during `np.column_stack`).
+- **Feature matrix footprint:** **156.4 MiB** (`float64`) during computation; **78.2 MiB** (`float32`) stored in `CryptoTraderEnv.price_features` per ADR-0001 `IMP-002`.
+- **Peak traced allocation:** **~385.0 MiB** (transient during `np.column_stack`).
 - **Empirical regime separation (seed 7, 1-year 1-minute):**
   - `range_bound`: `ret_std(1m/1h/1d/2w) = 1.00 / 1.00 / 0.93 / 0.47`, `log_vr_1d_2w = -0.214`, `autocorr_1d_2w = -0.195`, `drift_to_noise_2w = +0.010`, `mean_pullback_1w = 0.0285`.
   - `steady_grind`: `ret_std(1m/1h/1d/2w) = 1.00 / 1.00 / 0.99 / 0.70`, `log_vr_1d_2w = -0.110`, `autocorr_1d_2w = -0.128`, `drift_to_noise_2w = +0.116`, `mean_pullback_1w = 0.0124`.
