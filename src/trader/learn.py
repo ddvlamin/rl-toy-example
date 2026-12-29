@@ -129,6 +129,7 @@ def main() -> None:
     scenarios = tuple(GBM_SCENARIOS.keys())
     envs_per_scenario = 2
     gamma = 0.995
+    gbm_kwargs: dict[str, Any] = {"dt": DT_MINUTE, "duration_days": 365}
     logger.info(
         "Initializing %d balanced GBM environments (%d per scenario) across %s.",
         len(scenarios) * envs_per_scenario,
@@ -140,7 +141,7 @@ def main() -> None:
         envs_per_scenario=envs_per_scenario,
         log_dir=log_dir,
         gamma=gamma,
-        gbm_kwargs={"dt": DT_MINUTE, "duration_days": 365},
+        gbm_kwargs=gbm_kwargs,
     )
 
     policy_kwargs = {"net_arch": {"pi": [256, 128], "vf": [256, 128]}}
@@ -176,6 +177,7 @@ def main() -> None:
         eval_seed=1001,
         best_model_path=MODEL_SAVE_PATH,
         best_vec_normalize_path=VEC_NORMALIZE_PATH,
+        gbm_kwargs=gbm_kwargs,
         verbose=1,
     )
     callback_list = CallbackList(

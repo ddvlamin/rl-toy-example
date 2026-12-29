@@ -79,3 +79,42 @@ def test_evaluate_scenarios_batch_with_vec_normalize(tmp_path: Path) -> None:
         rtol=1e-12,
         atol=1e-12,
     )
+
+
+def test_evaluate_scenarios_batch_with_minute_gbm_kwargs(tmp_path: Path) -> None:
+    """Verify batched evaluation matches 40-dim minute-resolution training envs."""
+    from trader.random_walk import DT_MINUTE
+
+    scenarios = ("range_bound",)
+    gbm_kwargs = {"dt": DT_MINUTE, "duration_days": 14.05}
+    vec_env, _ = build_training_env(
+        scenarios=scenarios,
+        envs_per_scenario=1,
+        log_dir=tmp_path,
+        gamma=0.995,
+        gbm_kwargs=gbm_kwargs,
+    )
+    model = MaskablePPO(
+        "MlpPolicy",
+        vec_env,
+        n_steps=4,
+        batch_size=4,
+        n_epochs=1,
+        gamma=0.995,
+        verbose=0,
+        seed=7,
+    )
+    model.learn(total_timesteps=8)
+
+    results_df = evaluate_scenarios_batch(
+        policy=model,
+        scenarios=scenarios,
+        n_episodes=2,
+        seed=42,
+        gbm_kwargs=gbm_kwargs,
+        vec_normalize=vec_env,
+    )
+    vec_env.close()
+
+    assert len(results_df) == 2
+    assert np.all(np.isfinite(results_df["model_final_value"].to_numpy()))

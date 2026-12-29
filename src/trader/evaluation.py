@@ -60,6 +60,7 @@ def evaluate_scenarios_batch(
     log_ret_window: int = 10,
     zscore_window: int = 60,
     include_sunk_cost_features: bool = False,
+    gbm_kwargs: dict[str, Any] | None = None,
     vec_normalize: VecNormalize | None = None,
     vec_normalize_path: str | Path | None = None,
 ) -> pd.DataFrame:
@@ -75,6 +76,10 @@ def evaluate_scenarios_batch(
         log_ret_window: Lookback horizon ``k`` for rolling normalized log returns.
         zscore_window: Trailing estimation window ``W`` for price features.
         include_sunk_cost_features: Whether observations include sunk-cost features.
+        gbm_kwargs: Optional overrides forwarded to ``generate_gbm_regimes``
+            (e.g. ``dt``, ``duration_days``, ``total_steps``); if ``"dt"`` is
+            present, it is also passed to ``CryptoTraderEnv`` so feature
+            resolution matches the simulated series.
         vec_normalize: Optional live ``VecNormalize`` instance whose ``obs_rms``
             is used (without mutation) to normalize observations.
         vec_normalize_path: Optional path to a saved ``VecNormalize`` pickle file,
@@ -90,10 +95,13 @@ def evaluate_scenarios_batch(
     loaded_norm: VecNormalize | None = vec_normalize
     owns_loaded_norm = False
 
+    extra_gbm_kwargs = dict(gbm_kwargs) if gbm_kwargs is not None else {}
+    eval_dt = extra_gbm_kwargs.get("dt")
+
     rows: list[dict[str, Any]] = []
     try:
         for scenario_name in scenario_list:
-            scenario_params = GBM_SCENARIOS[scenario_name]
+            scenario_params = {**GBM_SCENARIOS[scenario_name], **extra_gbm_kwargs}
             envs: list[CryptoTraderEnv] = [
                 CryptoTraderEnv(
                     initial_balance=initial_balance,
@@ -110,6 +118,7 @@ def evaluate_scenarios_batch(
                     reward_fn=reward_step_excess_log_return,
                     success_fn=success_vs_buy_and_hold,
                     include_sunk_cost_features=include_sunk_cost_features,
+                    dt=eval_dt,
                 )
                 for _ in range(n_episodes)
             ]

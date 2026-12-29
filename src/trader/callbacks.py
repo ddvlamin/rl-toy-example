@@ -6,7 +6,7 @@ import logging
 import math
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TextIO
+from typing import Any, TextIO
 
 import numpy as np
 import pandas as pd
@@ -242,6 +242,7 @@ class ScenarioValidationCallback(BaseCallback):
         best_vec_normalize_path: str | Path = Path("vec_normalize.pkl"),
         initial_balance: float = 1000.0,
         transaction_fee_percent: float = 0.005,
+        gbm_kwargs: dict[str, Any] | None = None,
         verbose: int = 1,
     ) -> None:
         """Initialize the periodic multi-scenario validation callback.
@@ -255,6 +256,8 @@ class ScenarioValidationCallback(BaseCallback):
             best_vec_normalize_path: Output path for matching ``VecNormalize`` stats.
             initial_balance: Episode starting balance.
             transaction_fee_percent: Proportional per-side trading fee.
+            gbm_kwargs: Optional overrides forwarded to ``evaluate_scenarios_batch``
+                so validation matches training resolution and duration.
             verbose: Verbosity level.
         """
         super().__init__(verbose)
@@ -266,6 +269,9 @@ class ScenarioValidationCallback(BaseCallback):
         self.best_vec_normalize_path: Path = Path(best_vec_normalize_path)
         self.initial_balance: float = float(initial_balance)
         self.transaction_fee_percent: float = float(transaction_fee_percent)
+        self.gbm_kwargs: dict[str, Any] | None = (
+            dict(gbm_kwargs) if gbm_kwargs is not None else None
+        )
         self._last_eval_step: int = 0
         self.eval_count: int = 0
         self.best_score: float = -math.inf
@@ -293,6 +299,7 @@ class ScenarioValidationCallback(BaseCallback):
             seed=self.eval_seed,
             initial_balance=self.initial_balance,
             transaction_fee_percent=self.transaction_fee_percent,
+            gbm_kwargs=self.gbm_kwargs,
             vec_normalize=vec_norm,
         )
         summary_df = summarize_evaluation_results(

@@ -59,3 +59,49 @@ def test_scenario_validation_and_entropy_schedule_callbacks(tmp_path: Path) -> N
     assert best_vec_path.exists()
     assert model.ent_coef == pytest.approx(0.005, abs=1e-6)
     vec_env.close()
+
+
+def test_scenario_validation_callback_with_minute_gbm_kwargs(tmp_path: Path) -> None:
+    """Verify ScenarioValidationCallback syncs gbm_kwargs with minute training envs."""
+    from trader.random_walk import DT_MINUTE
+
+    scenarios = ("range_bound",)
+    gbm_kwargs = {"dt": DT_MINUTE, "duration_days": 14.05}
+    vec_env, _ = build_training_env(
+        scenarios=scenarios,
+        envs_per_scenario=1,
+        log_dir=tmp_path,
+        gamma=0.995,
+        gbm_kwargs=gbm_kwargs,
+    )
+    model = MaskablePPO(
+        "MlpPolicy",
+        vec_env,
+        n_steps=4,
+        batch_size=4,
+        n_epochs=1,
+        gamma=0.995,
+        verbose=0,
+        seed=7,
+    )
+
+    best_model_path = tmp_path / "best_minute_model"
+    best_vec_path = tmp_path / "best_minute_vec_normalize.pkl"
+    val_cb = ScenarioValidationCallback(
+        scenarios=scenarios,
+        eval_freq=8,
+        n_episodes=2,
+        eval_seed=1001,
+        best_model_path=best_model_path,
+        best_vec_normalize_path=best_vec_path,
+        gbm_kwargs=gbm_kwargs,
+        verbose=0,
+    )
+    model.learn(total_timesteps=8, callback=val_cb)
+    vec_env.close()
+
+    assert val_cb.eval_count == 1
+    assert val_cb.last_summary is not None
+    assert list(val_cb.last_summary.index) == list(scenarios)
+    assert best_model_path.with_suffix(".zip").exists()
+    assert best_vec_path.exists()
