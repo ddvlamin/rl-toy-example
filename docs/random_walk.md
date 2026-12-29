@@ -153,34 +153,28 @@ $$X_t = \underbrace{e^{-\kappa \Delta t}}_{\phi} X_{t - \Delta t} + \underbrace{
 
 ---
 
-### 3.3 Vectorized NumPy Implementation (No Python Loops)
+### 3.3 Linear-Time Vectorized Implementation ($O(N)$, No Python Loops)
 
-Unrolling $X_t = \phi X_{t-1} + \sigma_{\text{ou}} \varepsilon_t$ from $X_0 = 0$ gives an exponentially weighted moving sum of past shocks:
+Unrolling $X_t = \phi_{\text{step}} X_{t-1} + \sigma_{\text{ou,step}} \varepsilon_t$ from $X_0 = 0$ is algebraically identical to an exponentially weighted moving average with smoothing factor $\alpha = \theta_{\text{step}} = 1 - \phi_{\text{step}}$ applied to scaled shocks $s_t = (\sigma_{\text{ou,step}} / \theta_{\text{step}})\varepsilon_t$ (with $s_0 = 0$):
 
-$$X_t = \sum_{k=1}^{t} \phi^{t - k}\, (\sigma_{\text{ou}} \varepsilon_k) \qquad (t \ge 1,\; X_0 = 0)$$
+$$y_0 = 0, \qquad y_t = (1 - \theta_{\text{step}})\, y_{t-1} + \theta_{\text{step}} \cdot \frac{\sigma_{\text{ou,step}}}{\theta_{\text{step}}}\varepsilon_t = \phi_{\text{step}}\, y_{t-1} + \sigma_{\text{ou,step}}\,\varepsilon_t$$
 
-[`src/trader/random_walk.py`](../src/trader/random_walk.py#L92-L100) computes all timesteps simultaneously via a causal lower-triangular decay matrix $D$, where $D_{t, k} = \phi^{t - k}$ for $t \ge k$ and $0$ for $k > t$:
-
-$$D = \begin{pmatrix}
-1 & 0 & 0 & \cdots & 0 \\
-\phi & 1 & 0 & \cdots & 0 \\
-\phi^2 & \phi & 1 & \cdots & 0 \\
-\vdots & \vdots & \vdots & \ddots & \vdots \\
-\phi^{T-1} & \phi^{T-2} & \phi^{T-3} & \cdots & 1
-\end{pmatrix}$$
+[`src/trader/random_walk.py`](../src/trader/random_walk.py) computes this recurrence in $O(N)$ time and $O(N)$ memory via Cython-backed `pandas.Series.ewm`:
 
 ```python
-ou_shocks = rng.standard_normal(total_steps)
+theta_step, sigma_ou_step = _rescale_ou_params(ou_theta, ou_sigma, dt)
+ou_shocks = rng.standard_normal(n_steps)
 ou_shocks[0] = 0.0
-phi = 1.0 - ou_theta
-idx = np.arange(total_steps)
-exponents = idx[:, np.newaxis] - idx[np.newaxis, :]
-mask = exponents >= 0
-decay = np.where(mask, np.power(phi, np.maximum(exponents, 0)), 0.0)
-ou_cycle = decay @ (ou_sigma * ou_shocks)
+scaled_shocks = (sigma_ou_step / theta_step) * ou_shocks
+ou_cycle = (
+    pd.Series(scaled_shocks)
+    .ewm(alpha=theta_step, adjust=False)
+    .mean()
+    .to_numpy(dtype=np.float64)
+)
 ```
 
-Because `ou_shocks[0] = 0.0`, the $k = 0$ column contributes $\phi^t (\sigma_{\text{ou}} \cdot 0) = 0$, making `decay @ (ou_sigma * ou_shocks)` numerically identical to starting the sum at $k = 1$ while keeping $X_0 = 0$.
+For sub-daily step sizes $\Delta t$ (e.g., $\Delta t = 1/1440$ day for 1-minute resolution over 1 year = $525{,}600$ steps), `_rescale_ou_params()` maps daily parameters continuously via $\kappa = -\ln(1 - \theta_{\text{day}})$, $\theta_{\text{step}} = 1 - e^{-\kappa \Delta t}$, and $\sigma_{\text{ou,step}} = \sigma_\infty \sqrt{1 - e^{-2\kappa \Delta t}}$, preserving both calendar-day half-life and stationary swing standard deviation $\sigma_\infty$.
 
 ---
 
@@ -197,6 +191,9 @@ Because `ou_shocks[0] = 0.0`, the $k = 0$ column contributes $\phi^t (\sigma_{\t
 | `ou_sigma` | `float` | `0.02` | Finite, $\ge 0$ | OU daily shock standard deviation $\sigma_{\text{ou}}$. |
 | `initial_price` | `float` | `100.0` | Finite, $> 0$ | Starting asset price $P_0$. |
 | `seed` | `int \| np.random.Generator \| None` | `None` | Optional | Seed or NumPy `Generator` for reproducibility. |
+| `dt` | `float` | `1.0` | Finite, $> 0$ | Step size in days (`1.0` daily, `1/1440` 1-minute). |
+| `duration_days` | `float \| None` | `None` | Finite, $> 0$ (mutually exclusive with `total_steps`) | Optional episode length in calendar days (`round(duration_days / dt)` steps). |
+| `total_steps` | `int \| None` | `None` | $\ge 1$ (mutually exclusive with `duration_days`) | Optional exact number of generated steps allocated proportionally across regimes. |
 
 ### 4.2 Integration with `CryptoTraderEnv`
 
