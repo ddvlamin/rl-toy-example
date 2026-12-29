@@ -801,16 +801,37 @@ def test_reward_baseline_delta_and_vs_baseline_ratio() -> None:
 
 
 def test_gbm_scenarios_forwards_gbm_kwargs_for_minute_resolution() -> None:
-    """Verify gbm_kwargs (dt, duration_days) are forwarded when gbm_scenarios is set."""
+    """Verify gbm_kwargs (dt, duration_days) forward into env and multi-scale signals."""
     from trader.random_walk import DT_MINUTE, MINUTES_PER_DAY
 
+    duration_days = 16.0
+    expected_steps = int(duration_days * MINUTES_PER_DAY)
     env = CryptoTraderEnv(
         gbm_scenarios=("range_bound",),
-        gbm_kwargs={"dt": DT_MINUTE, "duration_days": 1.0},
+        gbm_kwargs={"dt": DT_MINUTE, "duration_days": duration_days},
     )
-    assert env.crypto_prices.shape[0] == MINUTES_PER_DAY
+    assert env.crypto_prices.shape[0] == expected_steps
+    assert env.start_step == 14 * MINUTES_PER_DAY
+    assert env.observation_space.shape == (40,)
+    assert env.price_features.dtype == np.float32
+    assert "norm_log_ret_2w" in env.feature_names
+    assert "log_vr_1d_2w" in env.feature_names
     assert env.current_scenario == "range_bound"
 
-    _, info = env.reset(seed=7)
-    assert env.crypto_prices.shape[0] == MINUTES_PER_DAY
+    obs, info = env.reset(seed=7)
+    assert env.crypto_prices.shape[0] == expected_steps
     assert info["scenario"] == "range_bound"
+    assert obs.shape == (40,)
+    assert np.all(np.isfinite(obs))
+
+    # Explicit dt works for precomputed minute price arrays
+    env_explicit = CryptoTraderEnv(crypto_prices=env.crypto_prices, dt=DT_MINUTE)
+    assert env_explicit.observation_space.shape == (40,)
+    assert env_explicit.start_step == 14 * MINUTES_PER_DAY
+
+    # Series shorter than the 14-day multi-scale warmup raises ValueError
+    with pytest.raises(ValueError, match="exceed warmup"):
+        CryptoTraderEnv(
+            gbm_scenarios=("range_bound",),
+            gbm_kwargs={"dt": DT_MINUTE, "duration_days": 1.0},
+        )
