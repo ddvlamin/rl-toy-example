@@ -1,6 +1,6 @@
 # Stochastic Price Generation: Geometric Brownian Motion & Ornstein-Uhlenbeck (AR(1))
 
-This document explains the mathematical model and vectorized NumPy implementation behind [`generate_gbm_regimes()`](../src/trader/random_walk.py#L46) in [`src/trader/random_walk.py`](../src/trader/random_walk.py), which generates synthetic daily price series with controllable upward, horizontal, and downward trend regimes for training and evaluating [`CryptoTraderEnv`](../src/trader/environment.py).
+This document explains the mathematical model and vectorized NumPy implementation behind [`generate_gbm_regimes()`](../src/trader/random_walk.py) in [`src/trader/random_walk.py`](../src/trader/random_walk.py), which generates synthetic price series at configurable step size `dt` (daily by default, down to 1-minute resolution) with controllable upward, horizontal, and downward trend regimes for training and evaluating [`CryptoTraderEnv`](../src/trader/environment.py).
 
 ---
 
@@ -23,17 +23,19 @@ At $t = 0$, both `log_returns[0]` and `ou_shocks[0]` are set to `0.0`, guarantee
 
 ### 2.1 Discrete-Time Formula & Term-by-Term Semantics
 
-In [`src/trader/random_walk.py`](../src/trader/random_walk.py#L84-L90), the macro trend is simulated over 1-day steps ($\Delta t = 1$):
+In [`src/trader/random_walk.py`](../src/trader/random_walk.py), the macro trend is simulated over configurable step size `dt` in days (defaulting to $\Delta t = 1$ for daily steps; `dt = 1 / 1440` for 1-minute resolution). The snippet below shows the general `dt`-scaled form:
 
 ```python
-mu_t = np.repeat(drifts_arr, lengths_arr)
-shocks = rng.standard_normal(total_steps)
-log_returns = (mu_t - 0.5 * volatility**2) + volatility * shocks
+mu_t = np.repeat(drifts_arr, step_lengths)
+n_steps = int(mu_t.size)
+shocks = rng.standard_normal(n_steps)
+vol_step = volatility * math.sqrt(dt)
+log_returns = (mu_t - 0.5 * volatility**2) * dt + vol_step * shocks
 log_returns[0] = 0.0
 log_price_trend = np.cumsum(log_returns)
 ```
 
-Written mathematically:
+For the daily base case ($\Delta t = 1$), this simplifies mathematically to:
 
 $$\underbrace{r_t}_{\text{log\_returns}} = \underbrace{\left(\mu_t - \frac{1}{2}\sigma^2\right)}_{\text{effective log-drift}} + \underbrace{\sigma \cdot Z_t}_{\text{scaled random shock}}, \qquad Z_t \sim \mathcal{N}(0, 1)$$
 
@@ -143,7 +145,7 @@ By Itô isometry, the stochastic integral is zero-mean Gaussian with variance $\
 
 $$X_t = \underbrace{e^{-\kappa \Delta t}}_{\phi} X_{t - \Delta t} + \underbrace{\sigma \sqrt{\frac{1 - e^{-2\kappa \Delta t}}{2\kappa}}}_{\sigma_{\text{ou}}} \, \varepsilon_t, \qquad \varepsilon_t \sim \mathcal{N}(0, 1)$$
 
-| Property | Continuous OU | Discrete AR(1) ($\Delta t = 1$) | In [`random_walk.py`](../src/trader/random_walk.py#L95-L100) |
+| Property | Continuous OU | Discrete AR(1) ($\Delta t = 1$) | In [`random_walk.py`](../src/trader/random_walk.py) |
 | :--- | :---: | :---: | :--- |
 | **Persistence** | $e^{-\kappa \Delta t}$ | $\phi$ | `phi = 1.0 - ou_theta` *(exact match for $\kappa = -\ln(1-\theta)$; Euler-Maruyama approximation for small $\theta$)* |
 | **Step Shock Std** | $\sigma \sqrt{\frac{1 - e^{-2\kappa\Delta t}}{2\kappa}}$ | $\sigma_{\text{ou}}$ | `ou_sigma` |
@@ -184,7 +186,7 @@ For sub-daily step sizes $\Delta t$ (e.g., $\Delta t = 1/1440$ day for 1-minute 
 
 | Parameter | Type | Default | Constraint | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `regime_lengths` | `Sequence[int]` | `(100, 80, 90, 85)` | Non-empty, all $\ge 1$, same length as `regime_drifts` | Daily steps per regime (sum = total series length). |
+| `regime_lengths` | `Sequence[int]` | `(100, 80, 90, 85)` | Non-empty, all $\ge 1$, same length as `regime_drifts` | Duration in days per regime whenever `duration_days` and `total_steps` are `None` (for any `dt`); otherwise relative weights used to allocate steps across regimes. |
 | `regime_drifts` | `Sequence[float]` | `(0.003, 0.0, -0.0025, 0.002)` | All finite | Daily drift $\mu$ per regime. |
 | `volatility` | `float` | `0.015` | Finite, $\ge 0$ | Daily GBM diffusion volatility $\sigma$. |
 | `ou_theta` | `float` | `0.15` | Finite, $\in [0, 1]$ | OU mean-reversion speed $\theta$ (`0` disables OU). |
