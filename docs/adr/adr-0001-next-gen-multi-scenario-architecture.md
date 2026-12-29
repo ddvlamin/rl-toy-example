@@ -31,7 +31,7 @@ We adopt the following four architectural decisions as the technical baseline fo
 
 ### 1. 1-Minute Simulation with $O(N)$ Dynamics & Decoupled Agent Decision Cadence
 
-- **Linear-Time OU Recurrence:** Replace the $O(N^2)$ matrix multiplication in `generate_gbm_regimes()` with an exact $O(N)$ recurrence using Cython-backed `pandas.Series.ewm(alpha=ou_theta, adjust=False).mean()` applied to `(ou_sigma / ou_theta) * ou_shocks` (with `ou_shocks[0] = 0.0`). Benchmarked at $N = 525{,}600$, this runs in **~14.6 ms**, uses **4.2 MB** RAM, achieves **$\le 2.2 \times 10^{-18}$** max error vs. the exact AR(1) recurrence, and requires **zero new dependencies** (`scipy` and `numba` are not currently installed).
+- **Linear-Time OU Recurrence:** Replace the $O(N^2)$ matrix multiplication in `generate_gbm_regimes()` with an exact $O(N)$ recurrence using Cython-backed `pandas.Series.ewm(alpha=ou_theta, adjust=False).mean()` applied to `(ou_sigma / ou_theta) * ou_shocks` (with `ou_shocks[0] = 0.0`). Benchmarked at $N = 525{,}600$, this runs in **~14.6 ms**, uses **4.2 MB** RAM, achieves **$\sim 2 \times 10^{-16}$** max error vs. the exact AR(1) recurrence over a full 50,000-step series (float64 machine precision; $\sim 2.2 \times 10^{-18}$ was observed only on the first 1,000 steps), and requires **zero new dependencies** (`scipy` and `numba` are not currently installed).
 - **Exact Per-Minute Parameter Rescaling:** Given $\Delta t = 1/1440$ day ($525{,}600$ minutes/year), rescale daily parameters via:
   - Drift: $\mu_{\min} = \mu_{\text{day}} \cdot \Delta t$
   - Diffusion volatility: $\sigma_{\min} = \sigma_{\text{day}} \cdot \sqrt{\Delta t}$
@@ -90,7 +90,7 @@ Retain the four canonical scenarios (`range_bound`, `high_beta_pullbacks`, `boom
 
 ### Positive
 
-- **POS-001**: Reduces 1-year 1-minute OU generation from an infeasible 2.21 TB $O(N^2)$ operation to **~14.6 ms and 4.2 MB** using existing `pandas` Cython primitives with machine-precision equivalence ($\le 2.2 \times 10^{-18}$).
+- **POS-001**: Reduces 1-year 1-minute OU generation from an infeasible 2.21 TB $O(N^2)$ operation to **~14.6 ms and 4.2 MB** using existing `pandas` Cython primitives with float64 machine-precision equivalence ($\sim 2 \times 10^{-16}$ over 50,000 steps; $\sim 2.2 \times 10^{-18}$ on the first 1,000 steps).
 - **POS-002**: Decoupling 1-minute price simulation from configurable hourly/4-hour decision cadence keeps full intra-bar path fidelity (including flash crashes and minute-scale realized volatility) while keeping RL training episodes fast (~2,190–8,760 steps/year) and planning horizons economically meaningful.
 - **POS-003**: Discrete fractional actions preserve `MaskablePPO` hard action masking, prevent continuous-action Gaussian micro-rebalancing fee bleed, and keep compatibility with existing callbacks, entropy schedules, and evaluation pipelines.
 - **POS-004**: Time-weighted cashflow-neutral rewards and fee-aware DCA Buy-and-Hold accounting mathematically eliminate inflow reward hacking while remaining 100% backwards compatible when cash injections are disabled.
@@ -118,7 +118,7 @@ Retain the four canonical scenarios (`range_bound`, `high_beta_pullbacks`, `boom
 ### Adding `scipy` or `numba` as Mandatory Core Dependencies for OU Recurrence
 
 - **ALT-005**: **Description**: Add `scipy` (`scipy.signal.lfilter`) or `numba` (`@njit`) to `pyproject.toml` strictly to compute the linear-time AR(1) OU process.
-- **ALT-006**: **Rejection Reason**: Neither package is currently installed in `.venv` or `pyproject.toml`. `pandas.Series.ewm(alpha=ou_theta, adjust=False).mean()` is already available, runs in Cython in 14.6 ms for 525,600 steps, and matches the exact recurrence to machine epsilon (`2.2e-18`), avoiding unnecessary dependency bloat.
+- **ALT-006**: **Rejection Reason**: Neither package is currently installed in `.venv` or `pyproject.toml`. `pandas.Series.ewm(alpha=ou_theta, adjust=False).mean()` is already available, runs in Cython in 14.6 ms for 525,600 steps, and matches the exact recurrence to float64 machine precision (`~2e-16` over 50,000 steps; `2.2e-18` on the first 1,000 steps), avoiding unnecessary dependency bloat.
 
 ### Raw Unadjusted Portfolio Return During Cash Injections
 

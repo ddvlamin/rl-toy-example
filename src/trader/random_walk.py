@@ -89,24 +89,31 @@ def _validate_gbm_params(
         raise ValueError(f"initial_price must be finite and > 0, got {initial_price}.")
     if dt <= 0.0 or not math.isfinite(dt):
         raise ValueError(f"dt must be finite and > 0, got {dt}.")
-    step_ns = round(dt * _NANOSECONDS_PER_DAY)
+    step_ns_float = dt * _NANOSECONDS_PER_DAY
+    if not math.isfinite(step_ns_float):
+        raise ValueError(f"dt ({dt}) is too large to represent as a pandas Timedelta.")
+    step_ns = round(step_ns_float)
     if step_ns < 1:
         raise ValueError(
             f"dt ({dt}) is too small to represent as a positive timedelta."
         )
+    if step_ns > pd.Timedelta.max.value:
+        raise ValueError(f"dt ({dt}) is too large to represent as a pandas Timedelta.")
     if duration_days is not None and total_steps is not None:
         raise ValueError("Specify at most one of duration_days and total_steps.")
-    if duration_days is not None:
-        if duration_days <= 0.0 or not math.isfinite(duration_days):
+    if duration_days is not None and (
+        duration_days <= 0.0 or not math.isfinite(duration_days)
+    ):
+        raise ValueError(f"duration_days must be finite and > 0, got {duration_days}.")
+    if total_steps is not None:
+        if isinstance(total_steps, bool) or not isinstance(
+            total_steps, (int, np.integer)
+        ):
             raise ValueError(
-                f"duration_days must be finite and > 0, got {duration_days}."
+                f"total_steps must be an integer, got {type(total_steps).__name__}."
             )
-        if round(duration_days / dt) < 1:
-            raise ValueError(
-                f"duration_days ({duration_days}) / dt ({dt}) must be >= 1 step."
-            )
-    if total_steps is not None and total_steps < 1:
-        raise ValueError(f"total_steps must be >= 1, got {total_steps}.")
+        if total_steps < 1:
+            raise ValueError(f"total_steps must be >= 1, got {total_steps}.")
 
     return lengths_arr, drifts_arr, step_ns
 
@@ -117,14 +124,36 @@ def _allocate_regime_steps(
 ) -> np.ndarray:
     """Allocate target_steps across regimes proportionally to lengths_arr."""
     weights = lengths_arr / float(lengths_arr.sum())
-    raw = weights * target_steps
-    allocated = np.floor(raw).astype(np.int64)
+    exact_steps = weights * target_steps
+    allocated = np.floor(exact_steps).astype(np.int64)
     remainder = target_steps - int(allocated.sum())
     if remainder > 0:
-        fractional = raw - allocated
+        fractional = exact_steps - allocated
         top_indices = np.argsort(-fractional, kind="stable")[:remainder]
         allocated[top_indices] += 1
     return allocated
+
+
+def _resolve_step_lengths(
+    lengths_arr: np.ndarray,
+    dt: float,
+    duration_days: float | None,
+    total_steps: int | None,
+) -> np.ndarray:
+    """Resolve per-regime step counts for the requested time resolution."""
+    if total_steps is not None:
+        return _allocate_regime_steps(lengths_arr, int(total_steps))
+    if duration_days is not None:
+        target_steps = round(duration_days / dt)
+        if target_steps < 1:
+            raise ValueError(
+                f"duration_days ({duration_days}) / dt ({dt}) must be >= 1 step."
+            )
+        return _allocate_regime_steps(lengths_arr, target_steps)
+    if dt == 1.0:
+        return lengths_arr
+    target_steps = max(1, round(float(lengths_arr.sum()) / dt))
+    return _allocate_regime_steps(lengths_arr, target_steps)
 
 
 def _rescale_ou_params(
@@ -133,10 +162,12 @@ def _rescale_ou_params(
     dt: float,
 ) -> tuple[float, float]:
     """Rescale daily OU parameters to step size dt preserving half-life and std."""
+    if ou_theta == 0.0:
+        return 0.0, 0.0
     if dt == 1.0 or ou_theta == 1.0:
         return ou_theta, ou_sigma
 
-    kappa = -math.log(1.0 - ou_theta)
+    kappa = -math.log1p(-ou_theta)
     theta_step = -math.expm1(-kappa * dt)
     one_minus_phi_sq = -math.expm1(-2.0 * kappa * dt)
     sigma_inf = ou_sigma / math.sqrt(ou_theta * (2.0 - ou_theta))
@@ -164,13 +195,16 @@ def generate_gbm_regimes(
     rescaled continuously to the requested step size ``dt`` (in days).
 
     Args:
-        regime_lengths: Relative duration (in days at ``dt=1.0``) of each trend
-            regime (all >= 1).
+        regime_lengths: Duration in days of each trend regime (all >= 1) whenever
+            ``duration_days`` and ``total_steps`` are ``None`` (for any ``dt``);
+            otherwise used as relative weights to allocate steps across regimes.
         regime_drifts: Daily drift (mu) per regime:
             > 0 for upward trend, 0 for horizontal trend, < 0 for downward trend.
         volatility: Daily GBM diffusion volatility (sigma >= 0).
         ou_theta: Daily mean-reversion speed in [0, 1] for short-term swings
-            (0 disables).
+            (0 disables). At ``ou_theta=1.0``, the process degenerates to i.i.d.
+            Gaussian white noise with std ``ou_sigma`` at every step (including
+            for ``dt < 1.0``).
         ou_sigma: Daily shock volatility (>= 0) of the mean-reverting component.
         initial_price: Starting asset price (strictly positive).
         seed: Optional integer seed or NumPy Generator for reproducibility.
@@ -184,7 +218,17 @@ def generate_gbm_regimes(
             ``duration_days``.
 
     Returns:
-        DataFrame with ``'timestamp'`` and ``'close_eur'`` columns.
+        DataFrame with ``'timestamp'`` and ``'close_eur'`` columns. Its length is
+        ``total_steps`` when provided, ``round(duration_days / dt)`` when
+        ``duration_days`` is provided, or ``max(1, round(sum(regime_lengths) / dt))``
+        when both are ``None``.
+
+    Raises:
+        ValueError: If any parameter is invalid (empty or mismatched regime
+            sequences, non-positive or non-finite bounds, non-integer or boolean
+            ``total_steps``, ``dt`` outside representable timedelta bounds, both
+            ``duration_days`` and ``total_steps`` specified, or
+            ``round(duration_days / dt) < 1``).
     """
     lengths_arr, drifts_arr, step_ns = _validate_gbm_params(
         regime_lengths=regime_lengths,
@@ -199,16 +243,12 @@ def generate_gbm_regimes(
     )
     rng = seed if isinstance(seed, np.random.Generator) else np.random.default_rng(seed)
 
-    if total_steps is not None:
-        step_lengths = _allocate_regime_steps(lengths_arr, total_steps)
-    elif duration_days is not None:
-        target_steps = round(duration_days / dt)
-        step_lengths = _allocate_regime_steps(lengths_arr, target_steps)
-    elif dt == 1.0:
-        step_lengths = lengths_arr
-    else:
-        target_steps = max(1, round(float(lengths_arr.sum()) / dt))
-        step_lengths = _allocate_regime_steps(lengths_arr, target_steps)
+    step_lengths = _resolve_step_lengths(
+        lengths_arr=lengths_arr,
+        dt=dt,
+        duration_days=duration_days,
+        total_steps=total_steps,
+    )
 
     mu_t = np.repeat(drifts_arr, step_lengths)
     n_steps = int(mu_t.size)
@@ -221,6 +261,10 @@ def generate_gbm_regimes(
 
     if ou_theta > 0.0 and ou_sigma > 0.0:
         theta_step, sigma_ou_step = _rescale_ou_params(ou_theta, ou_sigma, dt)
+    else:
+        theta_step, sigma_ou_step = 0.0, 0.0
+
+    if theta_step > 0.0 and sigma_ou_step > 0.0:
         ou_shocks = rng.standard_normal(n_steps)
         ou_shocks[0] = 0.0
         scaled_shocks = (sigma_ou_step / theta_step) * ou_shocks
