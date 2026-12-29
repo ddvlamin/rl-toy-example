@@ -17,7 +17,6 @@ from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
 
 from trader.callbacks import (
     EntropyScheduleCallback,
-    EpisodeLogger,
     EpisodeSummaryCallback,
     ScenarioValidationCallback,
 )
@@ -159,8 +158,10 @@ def main() -> None:
 
     scenarios = tuple(GBM_SCENARIOS.keys())
     envs_per_scenario = 2
-    gamma = 0.995
+    gamma = 0.9995
+    gae_lambda = 0.98
     gbm_kwargs: dict[str, Any] = {"dt": DT_MINUTE, "duration_days": 365}
+    eval_gbm_kwargs: dict[str, Any] = {"dt": DT_MINUTE, "duration_days": 60}
     logger.info(
         "Initializing %d balanced GBM environments (%d per scenario) across %s.",
         len(scenarios) * envs_per_scenario,
@@ -198,13 +199,12 @@ def main() -> None:
         batch_size=256,
         n_epochs=10,
         gamma=gamma,
-        gae_lambda=0.95,
+        gae_lambda=gae_lambda,
         ent_coef=0.025,
     )
     model.set_logger(sb3_logger)
 
     episode_log_callback = EpisodeSummaryCallback(verbose=1)
-    episode_logger = EpisodeLogger(logfile=log_dir / "episode_steps_log.tsv")
     entropy_callback = EntropyScheduleCallback(
         initial_ent_coef=0.025,
         final_ent_coef=0.0005,
@@ -217,11 +217,11 @@ def main() -> None:
         eval_seed=1001,
         best_model_path=MODEL_SAVE_PATH,
         best_vec_normalize_path=VEC_NORMALIZE_PATH,
-        gbm_kwargs=gbm_kwargs,
+        gbm_kwargs=eval_gbm_kwargs,
         verbose=1,
     )
     callback_list = CallbackList(
-        [episode_logger, episode_log_callback, entropy_callback, validation_callback]
+        [episode_log_callback, entropy_callback, validation_callback]
     )
 
     logger.info(
