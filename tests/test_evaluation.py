@@ -119,3 +119,32 @@ def test_evaluate_scenarios_batch_with_minute_gbm_kwargs(tmp_path: Path) -> None
 
     assert len(results_df) == 2
     assert np.all(np.isfinite(results_df["model_final_value"].to_numpy()))
+
+    # Verify chunked eval_batch_size=1 matches unchunked eval_batch_size=2 bit-for-bit
+    results_chunked = evaluate_scenarios_batch(
+        policy=model,
+        scenarios=scenarios,
+        n_episodes=2,
+        seed=42,
+        gbm_kwargs=gbm_kwargs,
+        decision_interval_steps=15,
+        eval_batch_size=1,
+        vec_normalize=vec_env,
+    )
+    results_unchunked = evaluate_scenarios_batch(
+        policy=model,
+        scenarios=scenarios,
+        n_episodes=2,
+        seed=42,
+        gbm_kwargs=gbm_kwargs,
+        decision_interval_steps=15,
+        eval_batch_size=2,
+        vec_normalize=vec_env,
+    )
+    np.testing.assert_allclose(
+        results_chunked["model_final_value"].to_numpy(),
+        results_unchunked["model_final_value"].to_numpy(),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    assert list(results_chunked["episode"]) == [0, 1]
