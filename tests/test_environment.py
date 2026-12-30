@@ -859,3 +859,64 @@ def test_env_explicit_dt_overrides_gbm_kwargs_and_rejects_invalid_dt() -> None:
                 gbm_scenarios=("range_bound",),
                 gbm_kwargs={"dt": bad_dt, "duration_days": 1.0},
             )
+
+
+def test_decision_interval_steps_advances_clock_and_preserves_telescoping() -> None:
+    """Verify decision_interval_steps advances by k ticks, clamps at end, and telescopes."""
+    from trader.rewards import reward_step_excess_log_return
+
+    rng = np.random.default_rng(123)
+    prices = 100.0 * np.exp(np.cumsum(rng.normal(0.0005, 0.01, size=125)))
+    env = CryptoTraderEnv(
+        initial_balance=1000.0,
+        crypto_prices=prices,
+        transaction_fee_percent=0.005,
+        reward_fn=reward_step_excess_log_return,
+        include_sunk_cost_features=True,
+        decision_interval_steps=10,
+    )
+    # start_step=60, last_idx=124 -> remaining_ticks=64 -> ceil(64/10) = 7 steps
+    assert env.start_step == 60
+    assert env.episode_length == 7
+
+    obs, _ = env.reset()
+    assert env.current_step == 60
+
+    steps_visited = [env.current_step]
+    total_reward = 0.0
+    terminated = False
+    actions = [
+        Actions.Buy,
+        Actions.Hold,
+        Actions.Sell,
+        Actions.Buy,
+        Actions.Hold,
+        Actions.Hold,
+        Actions.Hold,
+    ]
+    for act in actions:
+        obs, r, terminated, truncated, info = env.step(int(act))
+        assert truncated is False
+        steps_visited.append(env.current_step)
+        total_reward += r
+        assert 0.0 <= float(obs[-1]) <= 1.0
+
+    assert terminated is True
+    assert steps_visited == [60, 70, 80, 90, 100, 110, 120, 124]
+
+    expected_total = float(
+        np.log(float(info["portfolio_value"]) / env.initial_balance)
+        - np.log(prices[-1] / prices[60])
+    )
+    assert total_reward == pytest.approx(expected_total, abs=1e-12)
+
+
+@pytest.mark.parametrize("bad_interval", [0, -5, True, False, 2.5, "60"])
+def test_decision_interval_steps_rejects_invalid_values(bad_interval: object) -> None:
+    """Verify invalid decision_interval_steps values raise ValueError."""
+    prices = np.linspace(100.0, 110.0, 80)
+    with pytest.raises(ValueError, match="decision_interval_steps"):
+        CryptoTraderEnv(
+            crypto_prices=prices,
+            decision_interval_steps=bad_interval,  # type: ignore[arg-type]
+        )

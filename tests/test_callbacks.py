@@ -73,6 +73,7 @@ def test_scenario_validation_callback_with_minute_gbm_kwargs(tmp_path: Path) -> 
         log_dir=tmp_path,
         gamma=0.995,
         gbm_kwargs=gbm_kwargs,
+        decision_interval_steps=15,
     )
     model = MaskablePPO(
         "MlpPolicy",
@@ -95,6 +96,7 @@ def test_scenario_validation_callback_with_minute_gbm_kwargs(tmp_path: Path) -> 
         best_model_path=best_model_path,
         best_vec_normalize_path=best_vec_path,
         gbm_kwargs=gbm_kwargs,
+        decision_interval_steps=15,
         verbose=0,
     )
     model.learn(total_timesteps=8, callback=val_cb)

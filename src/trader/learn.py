@@ -90,6 +90,7 @@ def build_training_env(
     gamma: float,
     *,
     gbm_kwargs: dict[str, Any] | None = None,
+    decision_interval_steps: int = 1,
 ) -> tuple[VecNormalize, int]:
     """Create balanced multi-scenario parallel environments with reward normalization.
 
@@ -125,6 +126,7 @@ def build_training_env(
                 holding_penalty=0.0,
                 gbm_kwargs=gbm_kwargs,
                 gbm_scenarios=(scenario_name,),
+                decision_interval_steps=decision_interval_steps,
                 reward_fn=reward_step_excess_log_return,
                 success_fn=success_vs_buy_and_hold,
             )
@@ -158,14 +160,16 @@ def main() -> None:
 
     scenarios = tuple(GBM_SCENARIOS.keys())
     envs_per_scenario = 2
-    gamma = 0.9995
-    gae_lambda = 0.98
+    decision_interval_steps = 240  # 4-hour agent cadence on 1-minute simulated paths
+    gamma = 0.994  # ~20-day half-life at 4-hour cadence (ADR-0001)
+    gae_lambda = 0.95  # ~2.3-day GAE trace at 4-hour cadence
     gbm_kwargs: dict[str, Any] = {"dt": DT_MINUTE, "duration_days": 365}
-    eval_gbm_kwargs: dict[str, Any] = {"dt": DT_MINUTE, "duration_days": 60}
     logger.info(
-        "Initializing %d balanced GBM environments (%d per scenario) across %s.",
+        "Initializing %d balanced GBM environments (%d per scenario, "
+        "decision_interval_steps=%d) across %s.",
         len(scenarios) * envs_per_scenario,
         envs_per_scenario,
+        decision_interval_steps,
         list(scenarios),
     )
     env, episode_length = build_training_env(
@@ -174,14 +178,15 @@ def main() -> None:
         log_dir=log_dir,
         gamma=gamma,
         gbm_kwargs=gbm_kwargs,
+        decision_interval_steps=decision_interval_steps,
     )
 
     policy_kwargs = {"net_arch": {"pi": [256, 128], "vf": [256, 128]}}
     n_steps = 2048
     rollout_size = len(scenarios) * envs_per_scenario * n_steps
-    num_episodes_to_train = 16
-    eval_every_n_episodes = 4
-    eval_n_episodes = 2
+    num_episodes_to_train = 1500
+    eval_every_n_episodes = 100
+    eval_n_episodes = 10
     total_timesteps_estimate = num_episodes_to_train * episode_length
     eval_freq = compute_eval_freq(
         eval_every_n_episodes=eval_every_n_episodes,
@@ -200,13 +205,13 @@ def main() -> None:
         n_epochs=10,
         gamma=gamma,
         gae_lambda=gae_lambda,
-        ent_coef=0.025,
+        ent_coef=0.015,
     )
     model.set_logger(sb3_logger)
 
     episode_log_callback = EpisodeSummaryCallback(verbose=1)
     entropy_callback = EntropyScheduleCallback(
-        initial_ent_coef=0.025,
+        initial_ent_coef=0.015,
         final_ent_coef=0.0005,
         total_timesteps=total_timesteps_estimate,
     )
@@ -217,7 +222,8 @@ def main() -> None:
         eval_seed=1001,
         best_model_path=MODEL_SAVE_PATH,
         best_vec_normalize_path=VEC_NORMALIZE_PATH,
-        gbm_kwargs=eval_gbm_kwargs,
+        gbm_kwargs=gbm_kwargs,
+        decision_interval_steps=decision_interval_steps,
         verbose=1,
     )
     callback_list = CallbackList(

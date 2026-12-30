@@ -61,6 +61,7 @@ def evaluate_scenarios_batch(
     zscore_window: int = 60,
     include_sunk_cost_features: bool = False,
     gbm_kwargs: dict[str, Any] | None = None,
+    decision_interval_steps: int = 1,
     vec_normalize: VecNormalize | None = None,
     vec_normalize_path: str | Path | None = None,
 ) -> pd.DataFrame:
@@ -119,6 +120,7 @@ def evaluate_scenarios_batch(
                     success_fn=success_vs_buy_and_hold,
                     include_sunk_cost_features=include_sunk_cost_features,
                     dt=eval_dt,
+                    decision_interval_steps=decision_interval_steps,
                 )
                 for _ in range(n_episodes)
             ]

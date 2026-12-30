@@ -243,6 +243,7 @@ class ScenarioValidationCallback(BaseCallback):
         initial_balance: float = 1000.0,
         transaction_fee_percent: float = 0.005,
         gbm_kwargs: dict[str, Any] | None = None,
+        decision_interval_steps: int = 1,
         verbose: int = 1,
     ) -> None:
         """Initialize the periodic multi-scenario validation callback.
@@ -272,6 +273,7 @@ class ScenarioValidationCallback(BaseCallback):
         self.gbm_kwargs: dict[str, Any] | None = (
             dict(gbm_kwargs) if gbm_kwargs is not None else None
         )
+        self.decision_interval_steps: int = int(decision_interval_steps)
         self._last_eval_step: int = 0
         self.eval_count: int = 0
         self.best_score: float = -math.inf
@@ -300,6 +302,7 @@ class ScenarioValidationCallback(BaseCallback):
             initial_balance=self.initial_balance,
             transaction_fee_percent=self.transaction_fee_percent,
             gbm_kwargs=self.gbm_kwargs,
+            decision_interval_steps=self.decision_interval_steps,
             vec_normalize=vec_norm,
         )
         summary_df = summarize_evaluation_results(

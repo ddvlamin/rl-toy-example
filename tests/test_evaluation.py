@@ -112,6 +112,7 @@ def test_evaluate_scenarios_batch_with_minute_gbm_kwargs(tmp_path: Path) -> None
         n_episodes=2,
         seed=42,
         gbm_kwargs=gbm_kwargs,
+        decision_interval_steps=15,
         vec_normalize=vec_env,
     )
     vec_env.close()
