@@ -17,6 +17,7 @@ from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
 
 from trader.callbacks import (
     EntropyScheduleCallback,
+    EpisodeLogger,
     EpisodeSummaryCallback,
     ScenarioValidationCallback,
 )
@@ -210,6 +211,7 @@ def main() -> None:
     model.set_logger(sb3_logger)
 
     episode_log_callback = EpisodeSummaryCallback(verbose=1)
+    episode_logger = EpisodeLogger(logfile=log_dir / "episode_steps_log.tsv")
     entropy_callback = EntropyScheduleCallback(
         initial_ent_coef=0.015,
         final_ent_coef=0.0005,
@@ -227,7 +229,7 @@ def main() -> None:
         verbose=1,
     )
     callback_list = CallbackList(
-        [episode_log_callback, entropy_callback, validation_callback]
+        [episode_logger, episode_log_callback, entropy_callback, validation_callback]
     )
 
     logger.info(
