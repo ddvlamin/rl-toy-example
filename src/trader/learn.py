@@ -184,9 +184,9 @@ def main() -> None:
     policy_kwargs = {"net_arch": {"pi": [256, 128], "vf": [256, 128]}}
     n_steps = 2048
     rollout_size = len(scenarios) * envs_per_scenario * n_steps
-    num_episodes_to_train = 10000
+    num_episodes_to_train = 8000
     eval_every_n_episodes = 100
-    eval_n_episodes = 10
+    eval_n_episodes = 30
     total_timesteps_estimate = num_episodes_to_train * episode_length
     eval_freq = compute_eval_freq(
         eval_every_n_episodes=eval_every_n_episodes,
