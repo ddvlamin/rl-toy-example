@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import logging
 import math
 from collections.abc import Sequence
@@ -20,6 +21,7 @@ from trader.environment import (
     CryptoTraderEnv,
     success_vs_buy_and_hold,
 )
+from trader.mlflow_tracking import load_model_bundle
 from trader.random_walk import GBM_SCENARIOS, generate_gbm_regimes
 from trader.rewards import reward_step_excess_log_return
 
@@ -350,20 +352,116 @@ def evaluate_scenario(
     return terminal_info
 
 
-def main() -> None:
+def evaluate_from_mlflow_run(
+    run_id: str,
+    *,
+    tracking_uri: str | None = None,
+    n_episodes: int = 500,
+    seed: int = 42,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Load a logged MLflow model bundle and run multi-scenario evaluation.
+
+    Args:
+        run_id: MLflow run ID containing the logged ``pyfunc`` model bundle.
+        tracking_uri: Optional MLflow tracking URI override.
+        n_episodes: Number of simulated episodes per scenario.
+        seed: Random seed for reproducible scenario generation.
+
+    Returns:
+        Tuple ``(results_df, summary_df)``.
+    """
+    model, vec_norm, env_config = load_model_bundle(
+        run_id=run_id, tracking_uri=tracking_uri
+    )
+    initial_balance = float(env_config.get("initial_balance", 1000.0))
+    scenarios = env_config.get("scenarios") or None
+    try:
+        results_df = evaluate_scenarios_batch(
+            policy=model,
+            scenarios=scenarios,
+            n_episodes=n_episodes,
+            seed=seed,
+            initial_balance=initial_balance,
+            transaction_fee_percent=float(
+                env_config.get("transaction_fee_percent", 0.005)
+            ),
+            log_ret_window=int(env_config.get("log_ret_window", 10)),
+            zscore_window=int(env_config.get("zscore_window", 60)),
+            include_sunk_cost_features=bool(
+                env_config.get("include_sunk_cost_features", False)
+            ),
+            gbm_kwargs=env_config.get("gbm_kwargs"),
+            decision_interval_steps=int(
+                env_config.get("decision_interval_steps", 1)
+            ),
+            vec_normalize=vec_norm,
+        )
+    finally:
+        if vec_norm is not None:
+            vec_norm.close()
+
+    summary_df = summarize_evaluation_results(
+        results_df, initial_balance=initial_balance
+    )
+    return results_df, summary_df
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments for the evaluation entrypoint."""
+    parser = argparse.ArgumentParser(
+        description="Evaluate a trained MaskablePPO cryptocurrency agent."
+    )
+    parser.add_argument(
+        "--run-id",
+        type=str,
+        default=None,
+        help="MLflow run ID to load the model bundle from instead of local files.",
+    )
+    parser.add_argument(
+        "--tracking-uri",
+        type=str,
+        default=None,
+        help="Optional MLflow tracking URI override when --run-id is provided.",
+    )
+    parser.add_argument(
+        "--n-episodes",
+        type=int,
+        default=500,
+        help="Number of simulated evaluation episodes per scenario (default: 500).",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Random seed for reproducible GBM scenario generation (default: 42).",
+    )
+    return parser.parse_args(list(argv) if argv is not None else None)
+
+
+def main(argv: Sequence[str] | None = None) -> None:
     """Evaluate a saved MaskablePPO policy across all four GBM market scenarios."""
     logging.basicConfig(level=logging.INFO)
-    model = MaskablePPO.load(str(DEFAULT_MODEL_PATH))
-    vec_path = (
-        DEFAULT_VEC_NORMALIZE_PATH if DEFAULT_VEC_NORMALIZE_PATH.exists() else None
-    )
-    results_df = evaluate_scenarios_batch(
-        policy=model,
-        n_episodes=500,
-        seed=42,
-        vec_normalize_path=vec_path,
-    )
-    summary_df = summarize_evaluation_results(results_df, initial_balance=1000.0)
+    args = parse_args(argv)
+    if args.run_id is not None:
+        logger.info("Loading model bundle from MLflow run_id=%s", args.run_id)
+        _, summary_df = evaluate_from_mlflow_run(
+            run_id=args.run_id,
+            tracking_uri=args.tracking_uri,
+            n_episodes=args.n_episodes,
+            seed=args.seed,
+        )
+    else:
+        model = MaskablePPO.load(str(DEFAULT_MODEL_PATH))
+        vec_path = (
+            DEFAULT_VEC_NORMALIZE_PATH if DEFAULT_VEC_NORMALIZE_PATH.exists() else None
+        )
+        results_df = evaluate_scenarios_batch(
+            policy=model,
+            n_episodes=args.n_episodes,
+            seed=args.seed,
+            vec_normalize_path=vec_path,
+        )
+        summary_df = summarize_evaluation_results(results_df, initial_balance=1000.0)
     logger.info("\n%s", summary_df.to_string())
 
 
