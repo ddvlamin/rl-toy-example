@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 from sb3_contrib import MaskablePPO
 
+from trader.config import EnvConfig
 from trader.evaluation import evaluate_scenarios_batch, summarize_evaluation_results
 from trader.learn import build_training_env
 from trader.random_walk import GBM_SCENARIOS
@@ -15,8 +16,9 @@ from trader.random_walk import GBM_SCENARIOS
 def test_evaluate_scenarios_batch_with_vec_normalize(tmp_path: Path) -> None:
     """Verify batched multi-scenario evaluation applies VecNormalize stats cleanly."""
     scenarios = tuple(GBM_SCENARIOS.keys())
+    env_config = EnvConfig(scenarios=scenarios)
     vec_env, _ = build_training_env(
-        scenarios=scenarios,
+        env_config=env_config,
         envs_per_scenario=1,
         log_dir=tmp_path,
         gamma=0.995,
@@ -39,7 +41,7 @@ def test_evaluate_scenarios_batch_with_vec_normalize(tmp_path: Path) -> None:
 
     results_df = evaluate_scenarios_batch(
         policy=model,
-        scenarios=scenarios,
+        env_config=env_config,
         n_episodes=3,
         seed=42,
         vec_normalize=vec_env,
@@ -68,7 +70,7 @@ def test_evaluate_scenarios_batch_with_vec_normalize(tmp_path: Path) -> None:
     # Verify loading from saved VecNormalize file produces identical deterministic output
     results_from_file = evaluate_scenarios_batch(
         policy=model,
-        scenarios=scenarios,
+        env_config=env_config,
         n_episodes=3,
         seed=42,
         vec_normalize_path=stats_path,
@@ -87,12 +89,12 @@ def test_evaluate_scenarios_batch_with_minute_gbm_kwargs(tmp_path: Path) -> None
 
     scenarios = ("range_bound",)
     gbm_kwargs = {"dt": DT_MINUTE, "duration_days": 14.05}
+    train_env_config = EnvConfig(scenarios=scenarios, gbm_kwargs=gbm_kwargs)
     vec_env, _ = build_training_env(
-        scenarios=scenarios,
+        env_config=train_env_config,
         envs_per_scenario=1,
         log_dir=tmp_path,
         gamma=0.995,
-        gbm_kwargs=gbm_kwargs,
     )
     model = MaskablePPO(
         "MlpPolicy",
@@ -106,13 +108,16 @@ def test_evaluate_scenarios_batch_with_minute_gbm_kwargs(tmp_path: Path) -> None
     )
     model.learn(total_timesteps=8)
 
-    results_df = evaluate_scenarios_batch(
-        policy=model,
+    eval_env_config = EnvConfig(
         scenarios=scenarios,
-        n_episodes=2,
-        seed=42,
         gbm_kwargs=gbm_kwargs,
         decision_interval_steps=15,
+    )
+    results_df = evaluate_scenarios_batch(
+        policy=model,
+        env_config=eval_env_config,
+        n_episodes=2,
+        seed=42,
         vec_normalize=vec_env,
     )
     vec_env.close()
@@ -123,21 +128,17 @@ def test_evaluate_scenarios_batch_with_minute_gbm_kwargs(tmp_path: Path) -> None
     # Verify chunked eval_batch_size=1 matches unchunked eval_batch_size=2 bit-for-bit
     results_chunked = evaluate_scenarios_batch(
         policy=model,
-        scenarios=scenarios,
+        env_config=eval_env_config,
         n_episodes=2,
         seed=42,
-        gbm_kwargs=gbm_kwargs,
-        decision_interval_steps=15,
         eval_batch_size=1,
         vec_normalize=vec_env,
     )
     results_unchunked = evaluate_scenarios_batch(
         policy=model,
-        scenarios=scenarios,
+        env_config=eval_env_config,
         n_episodes=2,
         seed=42,
-        gbm_kwargs=gbm_kwargs,
-        decision_interval_steps=15,
         eval_batch_size=2,
         vec_normalize=vec_env,
     )

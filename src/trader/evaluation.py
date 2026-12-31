@@ -15,15 +15,14 @@ from sb3_contrib import MaskablePPO
 from sb3_contrib.common.maskable.utils import get_action_masks
 from stable_baselines3.common.vec_env import DummyVecEnv, VecEnv, VecNormalize
 
+from trader.config import EnvConfig, EvalConfig
 from trader.environment import (
     SUCCESS_REL_TOL,
     Actions,
     CryptoTraderEnv,
-    success_vs_buy_and_hold,
 )
 from trader.mlflow_tracking import load_model_bundle
 from trader.random_walk import GBM_SCENARIOS, generate_gbm_regimes
-from trader.rewards import reward_step_excess_log_return
 
 logger = logging.getLogger(__name__)
 
@@ -53,17 +52,11 @@ def _load_frozen_vec_normalize(
 
 def evaluate_scenarios_batch(
     policy: MaskablePPO,
-    scenarios: Sequence[str] | None = None,
-    n_episodes: int = 100,
-    seed: int = 42,
+    env_config: EnvConfig | None = None,
     *,
-    initial_balance: float = 1000.0,
-    transaction_fee_percent: float = 0.005,
-    log_ret_window: int = 10,
-    zscore_window: int = 60,
-    include_sunk_cost_features: bool = False,
-    gbm_kwargs: dict[str, Any] | None = None,
-    decision_interval_steps: int = 1,
+    eval_config: EvalConfig | None = None,
+    n_episodes: int | None = None,
+    seed: int | None = None,
     eval_batch_size: int | None = None,
     vec_normalize: VecNormalize | None = None,
     vec_normalize_path: str | Path | None = None,
@@ -72,18 +65,15 @@ def evaluate_scenarios_batch(
 
     Args:
         policy: Trained ``MaskablePPO`` policy.
-        scenarios: Scenario names from ``GBM_SCENARIOS`` (defaults to all four).
-        n_episodes: Number of independent simulated episodes per scenario.
-        seed: Base random seed for reproducible GBM trajectory generation.
-        initial_balance: Starting fiat balance per episode.
-        transaction_fee_percent: Proportional per-side trading fee.
-        log_ret_window: Lookback horizon ``k`` for rolling normalized log returns.
-        zscore_window: Trailing estimation window ``W`` for price features.
-        include_sunk_cost_features: Whether observations include sunk-cost features.
-        gbm_kwargs: Optional overrides forwarded to ``generate_gbm_regimes``
-            (e.g. ``dt``, ``duration_days``, ``total_steps``); if ``"dt"`` is
-            present, it is also passed to ``CryptoTraderEnv`` so feature
-            resolution matches the simulated series.
+        env_config: Schema-validated environment configuration. Defaults to
+            ``EnvConfig()``.
+        eval_config: Optional evaluation configuration supplying default
+            ``eval_n_episodes``, ``eval_seed``, and ``eval_batch_size``.
+        n_episodes: Optional override for episodes per scenario (defaults to
+            ``eval_config.eval_n_episodes`` or ``100``).
+        seed: Optional override for RNG seed (defaults to ``eval_config.eval_seed``
+            or ``42``).
+        eval_batch_size: Optional override for chunk size per scenario batch.
         vec_normalize: Optional live ``VecNormalize`` instance whose ``obs_rms``
             is used (without mutation) to normalize observations.
         vec_normalize_path: Optional path to a saved ``VecNormalize`` pickle file,
@@ -92,50 +82,55 @@ def evaluate_scenarios_batch(
     Returns:
         DataFrame with one row per simulated episode across all scenarios.
     """
-    scenario_list = (
-        tuple(GBM_SCENARIOS.keys()) if scenarios is None else tuple(scenarios)
+    cfg = env_config if env_config is not None else EnvConfig()
+    num_episodes = (
+        int(n_episodes)
+        if n_episodes is not None
+        else (eval_config.eval_n_episodes if eval_config is not None else 100)
     )
-    rng = np.random.default_rng(seed)
+    eval_seed = (
+        int(seed)
+        if seed is not None
+        else (eval_config.eval_seed if eval_config is not None else 42)
+    )
+    batch_size_override = (
+        eval_batch_size
+        if eval_batch_size is not None
+        else (eval_config.eval_batch_size if eval_config is not None else None)
+    )
+
+    scenario_list = cfg.scenarios
+    rng = np.random.default_rng(eval_seed)
     loaded_norm: VecNormalize | None = vec_normalize
     owns_loaded_norm = False
 
-    extra_gbm_kwargs = dict(gbm_kwargs) if gbm_kwargs is not None else {}
-    eval_dt = extra_gbm_kwargs.get("dt")
-    if eval_batch_size is not None:
-        if eval_batch_size < 1:
-            raise ValueError(f"eval_batch_size must be >= 1, got {eval_batch_size}.")
-        chunk_size = int(eval_batch_size)
+    extra_gbm_kwargs = cfg.resolved_gbm_kwargs or {}
+    eval_dt = cfg.resolved_dt
+    if batch_size_override is not None:
+        if batch_size_override < 1:
+            raise ValueError(
+                f"eval_batch_size must be >= 1, got {batch_size_override}."
+            )
+        chunk_size = int(batch_size_override)
     elif eval_dt is not None and float(eval_dt) < 1.0:
         # Sub-daily 1-year feature matrices are ~78 MiB each; evaluate 1 episode at a
         # time by default to avoid OOM on memory-constrained hosts.
         chunk_size = 1
     else:
-        chunk_size = max(int(n_episodes), 1)
+        chunk_size = max(num_episodes, 1)
 
     rows: list[dict[str, Any]] = []
     try:
         for scenario_name in scenario_list:
             scenario_params = {**GBM_SCENARIOS[scenario_name], **extra_gbm_kwargs}
-            for batch_start in range(0, n_episodes, chunk_size):
-                batch_count = min(chunk_size, n_episodes - batch_start)
+            for batch_start in range(0, num_episodes, chunk_size):
+                batch_count = min(chunk_size, num_episodes - batch_start)
                 envs: list[CryptoTraderEnv] = [
-                    CryptoTraderEnv(
-                        initial_balance=initial_balance,
+                    CryptoTraderEnv.from_config(
+                        cfg,
                         crypto_prices=generate_gbm_regimes(**scenario_params, seed=rng)[
                             "close_eur"
                         ].to_numpy(),
-                        transaction_fee_percent=transaction_fee_percent,
-                        log_ret_window=log_ret_window,
-                        zscore_window=zscore_window,
-                        target_profit=0.0,
-                        below_target_penalty=0.0,
-                        buy_above_last_sell_penalty=0.0,
-                        holding_penalty=0.0,
-                        reward_fn=reward_step_excess_log_return,
-                        success_fn=success_vs_buy_and_hold,
-                        include_sunk_cost_features=include_sunk_cost_features,
-                        dt=eval_dt,
-                        decision_interval_steps=decision_interval_steps,
                     )
                     for _ in range(batch_count)
                 ]
@@ -277,7 +272,7 @@ def evaluate_scenario(
     model: MaskablePPO,
     scenario_name: str,
     *,
-    transaction_fee_percent: float = 0.005,
+    env_config: EnvConfig | None = None,
     vec_normalize_path: str | Path | None = DEFAULT_VEC_NORMALIZE_PATH,
 ) -> dict[str, Any]:
     """Run one deterministic evaluation episode for a single GBM scenario.
@@ -285,25 +280,14 @@ def evaluate_scenario(
     Args:
         model: Loaded MaskablePPO policy to evaluate.
         scenario_name: Preset scenario key from ``GBM_SCENARIOS``.
-        transaction_fee_percent: Proportional per-side trading fee.
+        env_config: Optional schema-validated environment configuration.
         vec_normalize_path: Optional path to saved ``VecNormalize`` stats.
 
     Returns:
         Terminal step ``info`` dictionary from the completed episode.
     """
-    base_env = CryptoTraderEnv(
-        initial_balance=1000.0,
-        transaction_fee_percent=transaction_fee_percent,
-        log_ret_window=10,
-        zscore_window=60,
-        target_profit=0.0,
-        below_target_penalty=0.0,
-        buy_above_last_sell_penalty=0.0,
-        holding_penalty=0.0,
-        gbm_scenarios=(scenario_name,),
-        reward_fn=reward_step_excess_log_return,
-        success_fn=success_vs_buy_and_hold,
-    )
+    cfg = env_config if env_config is not None else EnvConfig()
+    base_env = CryptoTraderEnv.from_config(cfg, gbm_scenarios=(scenario_name,))
     raw_env = DummyVecEnv([lambda: base_env])
     eval_env: VecEnv
     if vec_normalize_path is not None and Path(vec_normalize_path).exists():
@@ -373,27 +357,12 @@ def evaluate_from_mlflow_run(
     model, vec_norm, env_config = load_model_bundle(
         run_id=run_id, tracking_uri=tracking_uri
     )
-    initial_balance = float(env_config.get("initial_balance", 1000.0))
-    scenarios = env_config.get("scenarios") or None
     try:
         results_df = evaluate_scenarios_batch(
             policy=model,
-            scenarios=scenarios,
+            env_config=env_config,
             n_episodes=n_episodes,
             seed=seed,
-            initial_balance=initial_balance,
-            transaction_fee_percent=float(
-                env_config.get("transaction_fee_percent", 0.005)
-            ),
-            log_ret_window=int(env_config.get("log_ret_window", 10)),
-            zscore_window=int(env_config.get("zscore_window", 60)),
-            include_sunk_cost_features=bool(
-                env_config.get("include_sunk_cost_features", False)
-            ),
-            gbm_kwargs=env_config.get("gbm_kwargs"),
-            decision_interval_steps=int(
-                env_config.get("decision_interval_steps", 1)
-            ),
             vec_normalize=vec_norm,
         )
     finally:
@@ -401,7 +370,7 @@ def evaluate_from_mlflow_run(
             vec_norm.close()
 
     summary_df = summarize_evaluation_results(
-        results_df, initial_balance=initial_balance
+        results_df, initial_balance=env_config.initial_balance
     )
     return results_df, summary_df
 

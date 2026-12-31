@@ -9,11 +9,13 @@ import pytest
 from sb3_contrib import MaskablePPO
 from stable_baselines3.common.vec_env import VecNormalize
 
+from trader.config import EnvConfig, PPOConfig, TrainingConfig
 from trader.learn import (
     build_training_env,
     compute_eval_freq,
     compute_resume_initial_progress_remaining,
     linear_schedule,
+    resolve_resume_schedule_bounds,
 )
 from trader.random_walk import GBM_SCENARIOS
 
@@ -51,7 +53,6 @@ def test_linear_schedule_anchored_for_resumed_progress() -> None:
     assert schedule(p0) == pytest.approx(5e-6, abs=1e-12)
     assert schedule(p0 / 2.0) == pytest.approx(3e-6, abs=1e-12)
     assert schedule(0.0) == pytest.approx(1e-6, abs=1e-12)
-    # Values above p0 clamp to initial_value
     assert schedule(1.0) == pytest.approx(5e-6, abs=1e-12)
 
     with pytest.raises(ValueError, match="initial_progress_remaining"):
@@ -60,11 +61,44 @@ def test_linear_schedule_anchored_for_resumed_progress() -> None:
         compute_resume_initial_progress_remaining(100, 0)
 
 
+def test_resolve_resume_schedule_bounds_continuation_and_warm_start() -> None:
+    """Verify seamless parent continuation vs explicit config warm-start overrides."""
+    default_cfg = TrainingConfig()
+
+    # 1. Seamless continuation (no explicit PPO fields): inherits parent ending values
+    init_lr, final_lr, init_ent, final_ent = resolve_resume_schedule_bounds(
+        config=default_cfg,
+        explicit_ppo_fields=set(),
+        parent_end_lr=5e-6,
+        parent_end_ent_coef=0.0005,
+        reset_num_timesteps=False,
+    )
+    assert init_lr == pytest.approx(5e-6)
+    assert final_lr == pytest.approx(5e-6)
+    assert init_ent == pytest.approx(0.0005)
+    assert final_ent == pytest.approx(0.0005)
+
+    # 2. Custom warm start via --config (without --reset-num-timesteps): honors config verbatim
+    repo_root = Path(__file__).resolve().parent.parent
+    finetune_cfg = TrainingConfig.from_file(repo_root / "configs" / "finetune.yaml")
+    init_lr, final_lr, init_ent, final_ent = resolve_resume_schedule_bounds(
+        config=finetune_cfg,
+        explicit_ppo_fields=set(finetune_cfg.ppo.model_fields_set),
+        parent_end_lr=5e-6,
+        parent_end_ent_coef=0.0005,
+        reset_num_timesteps=False,
+    )
+    assert init_lr == pytest.approx(5e-6)
+    assert final_lr == pytest.approx(1e-6)
+    assert init_ent == pytest.approx(0.0005)
+    assert final_ent == pytest.approx(0.0001)
+
+
 def test_build_training_env_balances_scenarios_and_trains(tmp_path: Path) -> None:
     """Verify balanced 8-env VecNormalize setup and MaskablePPO rollout compatibility."""
     scenarios = tuple(GBM_SCENARIOS.keys())
     env, episode_length = build_training_env(
-        scenarios=scenarios,
+        env_config=EnvConfig(scenarios=scenarios),
         envs_per_scenario=2,
         log_dir=tmp_path,
         gamma=0.995,
@@ -103,11 +137,13 @@ def test_build_training_env_forwards_gbm_kwargs(tmp_path: Path) -> None:
 
     duration_days = 16.0
     env, episode_length = build_training_env(
-        scenarios=("range_bound",),
+        env_config=EnvConfig(
+            scenarios=("range_bound",),
+            gbm_kwargs={"dt": DT_MINUTE, "duration_days": duration_days},
+        ),
         envs_per_scenario=1,
         log_dir=tmp_path,
         gamma=0.995,
-        gbm_kwargs={"dt": DT_MINUTE, "duration_days": duration_days},
     )
     try:
         start_step = int(env.get_attr("start_step")[0])
@@ -117,17 +153,20 @@ def test_build_training_env_forwards_gbm_kwargs(tmp_path: Path) -> None:
         env.close()
 
 
-def test_parse_args_resume_flags() -> None:
-    """Verify learn.py CLI argument parsing for --resume-run-id and options."""
+def test_parse_args_config_and_resume_flags() -> None:
+    """Verify learn.py CLI argument parsing for --config and --resume-run-id."""
     from trader.learn import parse_args
 
     default_args = parse_args([])
+    assert default_args.config is None
     assert default_args.resume_run_id is None
     assert default_args.tracking_uri is None
     assert default_args.reset_num_timesteps is False
 
     resumed_args = parse_args(
         [
+            "--config",
+            "configs/default.yaml",
             "--resume-run-id",
             "run-abc",
             "--tracking-uri",
@@ -135,6 +174,7 @@ def test_parse_args_resume_flags() -> None:
             "--reset-num-timesteps",
         ]
     )
+    assert resumed_args.config == Path("configs/default.yaml")
     assert resumed_args.resume_run_id == "run-abc"
     assert resumed_args.tracking_uri == "sqlite:///test.db"
     assert resumed_args.reset_num_timesteps is True
@@ -146,9 +186,9 @@ def test_build_training_env_restores_vec_normalize_in_training_mode(
     """Verify build_training_env loads VecNormalize stats with training=True."""
     import numpy as np
 
-    scenarios = ("range_bound",)
+    env_cfg = EnvConfig(scenarios=("range_bound",))
     env1, _ = build_training_env(
-        scenarios=scenarios,
+        env_config=env_cfg,
         envs_per_scenario=1,
         log_dir=tmp_path / "run1",
         gamma=0.995,
@@ -163,7 +203,7 @@ def test_build_training_env_restores_vec_normalize_in_training_mode(
     env1.close()
 
     env2, _ = build_training_env(
-        scenarios=scenarios,
+        env_config=env_cfg,
         envs_per_scenario=2,
         log_dir=tmp_path / "run2",
         gamma=0.994,
@@ -180,7 +220,7 @@ def test_build_training_env_restores_vec_normalize_in_training_mode(
 
     with pytest.raises(FileNotFoundError, match="VecNormalize"):
         build_training_env(
-            scenarios=scenarios,
+            env_config=env_cfg,
             envs_per_scenario=1,
             log_dir=tmp_path / "run3",
             gamma=0.994,
@@ -207,7 +247,7 @@ def test_prepare_resumed_training_roundtrip_and_mismatch_guard(
 
     scenarios = ("range_bound",)
     vec_env, _ = build_training_env(
-        scenarios=scenarios,
+        env_config=EnvConfig(scenarios=scenarios),
         envs_per_scenario=1,
         log_dir=tmp_path / "logs1",
         gamma=0.995,
@@ -256,18 +296,20 @@ def test_prepare_resumed_training_roundtrip_and_mismatch_guard(
             vec_normalize_path=vec_path,
         )
 
+    resume_cfg = TrainingConfig(
+        envs_per_scenario=1,
+        log_dir=tmp_path / "logs2",
+        ppo=PPOConfig(gamma=0.994, initial_lr=1e-4, final_lr=1e-5),
+    )
     resumed_model, resumed_env, ep_len, resumed_cfg = prepare_resumed_training(
         resume_run_id=parent_run_id,
         tracking_uri=tracking_uri,
-        envs_per_scenario=1,
-        log_dir=tmp_path / "logs2",
-        gamma=0.994,
-        learning_rate=linear_schedule(1e-4, 1e-5),
+        config=resume_cfg,
         dst_dir=tmp_path / "resume_artifacts",
     )
     try:
         assert ep_len > 0
-        assert resumed_cfg["obs_dim"] == obs_dim
+        assert resumed_cfg.obs_dim == obs_dim
         assert resumed_env.training is True
         assert resumed_env.norm_reward is True
         assert float(resumed_env.obs_rms.count) == pytest.approx(saved_count)
@@ -281,7 +323,7 @@ def test_prepare_resumed_training_roundtrip_and_mismatch_guard(
         resumed_env.close()
 
     # Mismatched obs_dim in env_config raises ValueError before training begins
-    bad_cfg = {**env_config, "obs_dim": obs_dim + 5}
+    bad_cfg = env_config.model_copy(update={"obs_dim": obs_dim + 5})
     with mlflow.start_run() as bad_run:
         bad_run_id = bad_run.info.run_id
         log_model_bundle(
@@ -289,13 +331,15 @@ def test_prepare_resumed_training_roundtrip_and_mismatch_guard(
             env_config=bad_cfg,
             vec_normalize_path=vec_path,
         )
+    bad_train_cfg = TrainingConfig(
+        envs_per_scenario=1,
+        log_dir=tmp_path / "logs3",
+        ppo=PPOConfig(gamma=0.994, initial_lr=1e-4, final_lr=1e-4),
+    )
     with pytest.raises(ValueError, match="Observation dimension mismatch"):
         prepare_resumed_training(
             resume_run_id=bad_run_id,
             tracking_uri=tracking_uri,
-            envs_per_scenario=1,
-            log_dir=tmp_path / "logs3",
-            gamma=0.994,
-            learning_rate=1e-4,
+            config=bad_train_cfg,
             dst_dir=tmp_path / "resume_bad",
         )
