@@ -203,29 +203,37 @@ class EntropyScheduleCallback(BaseCallback):
         initial_ent_coef: float,
         final_ent_coef: float,
         total_timesteps: int,
+        start_timesteps: int = 0,
         verbose: int = 0,
     ) -> None:
         """Initialize the linear entropy schedule callback.
 
         Args:
-            initial_ent_coef: Starting entropy coefficient at timestep 0.
-            final_ent_coef: Ending entropy coefficient at ``total_timesteps``.
-            total_timesteps: Total planned training timesteps for annealing.
+            initial_ent_coef: Starting entropy coefficient at ``start_timesteps``.
+            final_ent_coef: Ending entropy coefficient at
+                ``start_timesteps + total_timesteps``.
+            total_timesteps: Planned training timesteps for this run's annealing.
+            start_timesteps: Initial ``model.num_timesteps`` at the start of the
+                run (non-zero when resuming with ``reset_num_timesteps=False``).
             verbose: Verbosity level.
         """
         super().__init__(verbose)
         self.initial_ent_coef: float = float(initial_ent_coef)
         self.final_ent_coef: float = float(final_ent_coef)
         self.total_timesteps: int = max(int(total_timesteps), 1)
+        self.start_timesteps: int = max(int(start_timesteps), 0)
 
     def _on_step(self) -> bool:
-        """Update ``model.ent_coef`` based on current training progress."""
-        progress = min(float(self.num_timesteps) / float(self.total_timesteps), 1.0)
+        """Update ``model.ent_coef`` based on elapsed timesteps in this run."""
+        elapsed = max(self.num_timesteps - self.start_timesteps, 0)
+        progress = min(float(elapsed) / float(self.total_timesteps), 1.0)
         new_ent = self.initial_ent_coef + progress * (
             self.final_ent_coef - self.initial_ent_coef
         )
         if hasattr(self.model, "ent_coef"):
             self.model.ent_coef = new_ent
+        if hasattr(self, "logger") and self.logger is not None:
+            self.logger.record("train/ent_coef", float(new_ent))
         return True
 
 

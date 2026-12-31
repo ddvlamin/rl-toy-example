@@ -23,6 +23,7 @@ from trader.mlflow_tracking import (
     build_inference_env,
     configure_mlflow,
     get_experiment_name,
+    get_run_resume_schedule_state,
     get_tracking_uri,
     is_mlflow_enabled,
     load_model_bundle,
@@ -320,4 +321,36 @@ def test_learn_artifact_logging_and_evaluation_run_id(tmp_path: Path) -> None:
     assert len(results_df) == 2 * len(scenarios)
     assert list(summary_df.index) == list(scenarios)
     assert dict(client.get_run(run_id).data.metrics) == metrics_before
+
+
+def test_get_run_resume_schedule_state_prefers_metrics_then_params(
+    tmp_path: Path,
+) -> None:
+    """Verify resume schedule lookup prefers latest metrics and falls back to params."""
+    tracking_uri = f"sqlite:///{tmp_path / 'mlflow.db'}"
+    configure_mlflow(tracking_uri=tracking_uri, experiment_name="test-resume-state")
+
+    with mlflow.start_run() as run_metrics:
+        mlflow.log_params({"learning_rate_final": 5e-6, "ent_coef_final": 0.0005})
+        mlflow.log_metric("train/learning_rate", 5e-5, step=100)
+        mlflow.log_metric("train/learning_rate", 6.5e-6, step=200)
+        mlflow.log_metric("train/ent_coef", 0.002, step=100)
+        mlflow.log_metric("train/ent_coef", 0.0006, step=200)
+        metrics_run_id = run_metrics.info.run_id
+
+    end_lr, end_ent = get_run_resume_schedule_state(
+        metrics_run_id, tracking_uri=tracking_uri
+    )
+    assert end_lr == pytest.approx(6.5e-6)
+    assert end_ent == pytest.approx(0.0006)
+
+    with mlflow.start_run() as run_params_only:
+        mlflow.log_params({"learning_rate_final": 5e-6, "ent_coef_final": 0.0005})
+        params_run_id = run_params_only.info.run_id
+
+    fallback_lr, fallback_ent = get_run_resume_schedule_state(
+        params_run_id, tracking_uri=tracking_uri
+    )
+    assert fallback_lr == pytest.approx(5e-6)
+    assert fallback_ent == pytest.approx(0.0005)
 
