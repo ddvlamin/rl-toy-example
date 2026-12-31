@@ -9,7 +9,12 @@ import pytest
 from sb3_contrib import MaskablePPO
 from stable_baselines3.common.vec_env import VecNormalize
 
-from trader.learn import build_training_env, compute_eval_freq, linear_schedule
+from trader.learn import (
+    build_training_env,
+    compute_eval_freq,
+    compute_resume_initial_progress_remaining,
+    linear_schedule,
+)
 from trader.random_walk import GBM_SCENARIOS
 
 
@@ -33,6 +38,26 @@ def test_linear_schedule_interpolates_endpoints() -> None:
     assert schedule(1.0) == pytest.approx(3e-4, abs=1e-12)
     assert schedule(0.5) == pytest.approx(1.65e-4, abs=1e-12)
     assert schedule(0.0) == pytest.approx(3e-5, abs=1e-12)
+
+
+def test_linear_schedule_anchored_for_resumed_progress() -> None:
+    """Verify linear_schedule rescales progress_remaining when resuming without reset."""
+    p0 = compute_resume_initial_progress_remaining(
+        start_timesteps=16_842_752, new_timesteps=3_369_600
+    )
+    assert p0 == pytest.approx(3_369_600 / (16_842_752 + 3_369_600), rel=1e-12)
+
+    schedule = linear_schedule(5e-6, 1e-6, initial_progress_remaining=p0)
+    assert schedule(p0) == pytest.approx(5e-6, abs=1e-12)
+    assert schedule(p0 / 2.0) == pytest.approx(3e-6, abs=1e-12)
+    assert schedule(0.0) == pytest.approx(1e-6, abs=1e-12)
+    # Values above p0 clamp to initial_value
+    assert schedule(1.0) == pytest.approx(5e-6, abs=1e-12)
+
+    with pytest.raises(ValueError, match="initial_progress_remaining"):
+        linear_schedule(5e-6, 1e-6, initial_progress_remaining=0.0)
+    with pytest.raises(ValueError, match="new_timesteps"):
+        compute_resume_initial_progress_remaining(100, 0)
 
 
 def test_build_training_env_balances_scenarios_and_trains(tmp_path: Path) -> None:

@@ -604,3 +604,55 @@ def download_model_bundle_artifacts(
     finally:
         if python_model.vec_normalize is not None:
             python_model.vec_normalize.close()
+
+
+def _parse_optional_float(raw: Any) -> float | None:
+    """Parse a finite float from a metric or MLflow param string, or return None."""
+    if raw is None:
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def get_run_resume_schedule_state(
+    run_id: str,
+    tracking_uri: str | None = None,
+) -> tuple[float | None, float | None]:
+    """Fetch a parent MLflow run's ending learning rate and entropy coefficient.
+
+    Prefers the latest logged scalar metric (``train/learning_rate``,
+    ``train/ent_coef``) and falls back to the logged schedule endpoints
+    (``learning_rate_final``, ``ent_coef_final``).
+
+    Args:
+        run_id: Parent MLflow run ID.
+        tracking_uri: Optional MLflow tracking URI override.
+
+    Returns:
+        Tuple ``(ending_lr, ending_ent_coef)`` where either element may be ``None``
+        if unavailable in the parent run.
+    """
+    client = mlflow.tracking.MlflowClient(tracking_uri=get_tracking_uri(tracking_uri))
+    run = client.get_run(run_id)
+    params = run.data.params
+
+    end_lr: float | None = None
+    lr_history = client.get_metric_history(run_id, "train/learning_rate")
+    if lr_history:
+        latest_lr = max(lr_history, key=lambda m: (m.step, m.timestamp))
+        end_lr = _parse_optional_float(latest_lr.value)
+    if end_lr is None:
+        end_lr = _parse_optional_float(params.get("learning_rate_final"))
+
+    end_ent: float | None = None
+    ent_history = client.get_metric_history(run_id, "train/ent_coef")
+    if ent_history:
+        latest_ent = max(ent_history, key=lambda m: (m.step, m.timestamp))
+        end_ent = _parse_optional_float(latest_ent.value)
+    if end_ent is None:
+        end_ent = _parse_optional_float(params.get("ent_coef_final"))
+
+    return end_lr, end_ent

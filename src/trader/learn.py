@@ -39,6 +39,7 @@ from trader.mlflow_tracking import (
     configure_mlflow,
     download_model_bundle_artifacts,
     get_git_commit,
+    get_run_resume_schedule_state,
     is_mlflow_enabled,
     load_model_bundle,
     log_model_bundle,
@@ -59,22 +60,60 @@ VEC_NORMALIZE_PATH: Path = Path("vec_normalize.pkl")
 
 
 def linear_schedule(
-    initial_value: float, final_value: float
+    initial_value: float,
+    final_value: float,
+    *,
+    initial_progress_remaining: float = 1.0,
 ) -> Callable[[float], float]:
     """Build a linear schedule from ``initial_value`` to ``final_value``.
 
     Args:
-        initial_value: Value at the start of training (``progress_remaining == 1.0``).
-        final_value: Value at the end of training (``progress_remaining == 0.0``).
+        initial_value: Value at the start of the run
+            (``progress_remaining == initial_progress_remaining``).
+        final_value: Value at the end of the run (``progress_remaining == 0.0``).
+        initial_progress_remaining: SB3 ``progress_remaining`` value on the first
+            step of the run (``1.0`` for fresh runs, or
+            ``new_timesteps / (start_timesteps + new_timesteps)`` when resuming
+            with ``reset_num_timesteps=False``).
 
     Returns:
         Callable accepting SB3 ``progress_remaining`` in ``[0.0, 1.0]``.
+
+    Raises:
+        ValueError: If ``initial_progress_remaining`` is not in ``(0.0, 1.0]``.
     """
+    if not (0.0 < initial_progress_remaining <= 1.0):
+        raise ValueError(
+            "initial_progress_remaining must be in (0.0, 1.0], "
+            f"got {initial_progress_remaining}."
+        )
 
     def schedule(progress_remaining: float) -> float:
-        return final_value + progress_remaining * (initial_value - final_value)
+        scaled_progress = min(
+            max(progress_remaining / initial_progress_remaining, 0.0), 1.0
+        )
+        return final_value + scaled_progress * (initial_value - final_value)
 
     return schedule
+
+
+def compute_resume_initial_progress_remaining(
+    start_timesteps: int, new_timesteps: int
+) -> float:
+    """Compute SB3's initial ``progress_remaining`` (``P0``) for a resumed run.
+
+    Args:
+        start_timesteps: Existing ``model.num_timesteps`` before calling ``learn()``.
+        new_timesteps: Additional timesteps to train in this run (>= 1).
+
+    Returns:
+        Value in ``(0.0, 1.0]`` equal to ``new_timesteps / (start_timesteps + new_timesteps)``.
+    """
+    if new_timesteps < 1:
+        raise ValueError(f"new_timesteps must be >= 1, got {new_timesteps}.")
+    if start_timesteps <= 0:
+        return 1.0
+    return float(new_timesteps) / float(start_timesteps + new_timesteps)
 
 
 def compute_eval_freq(
@@ -543,7 +582,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         reset_num_timesteps = True
 
     rollout_size = len(scenarios) * envs_per_scenario * n_steps
-    num_episodes_to_train = 8000
+    num_episodes_to_train = 1600
     eval_every_n_episodes = 100
     eval_n_episodes = 30
     total_timesteps_estimate = num_episodes_to_train * episode_length
@@ -555,16 +594,46 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     model.set_logger(sb3_logger)
 
+    start_timesteps = 0 if reset_num_timesteps else int(model.num_timesteps)
+    if args.resume_run_id is not None and not reset_num_timesteps:
+        parent_end_lr, parent_end_ent = get_run_resume_schedule_state(
+            args.resume_run_id, tracking_uri=args.tracking_uri
+        )
+        if parent_end_lr is not None:
+            initial_lr = parent_end_lr
+            final_lr = min(final_lr, parent_end_lr)
+        if parent_end_ent is not None:
+            initial_ent_coef = parent_end_ent
+            final_ent_coef = min(final_ent_coef, parent_end_ent)
+        logger.info(
+            "Continuing schedules from parent run %s (start_t=%d): "
+            "lr %.2e -> %.2e, ent_coef %.4g -> %.4g.",
+            args.resume_run_id,
+            start_timesteps,
+            initial_lr,
+            final_lr,
+            initial_ent_coef,
+            final_ent_coef,
+        )
+
+    if args.resume_run_id is not None:
+        initial_progress_remaining = compute_resume_initial_progress_remaining(
+            start_timesteps, total_timesteps_estimate
+        )
+        model.learning_rate = linear_schedule(
+            initial_lr,
+            final_lr,
+            initial_progress_remaining=initial_progress_remaining,
+        )
+        model._setup_lr_schedule()
+        model.ent_coef = initial_ent_coef
+
     episode_log_callback = EpisodeSummaryCallback(verbose=1)
-    entropy_total_steps = (
-        total_timesteps_estimate
-        if reset_num_timesteps
-        else int(model.num_timesteps) + total_timesteps_estimate
-    )
     entropy_callback = EntropyScheduleCallback(
         initial_ent_coef=initial_ent_coef,
         final_ent_coef=final_ent_coef,
-        total_timesteps=entropy_total_steps,
+        total_timesteps=total_timesteps_estimate,
+        start_timesteps=start_timesteps,
     )
     validation_callback = ScenarioValidationCallback(
         scenarios=scenarios,
