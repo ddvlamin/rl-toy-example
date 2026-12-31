@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import shutil
 import subprocess
 import tempfile
 from collections.abc import Callable, Sequence
@@ -331,9 +332,11 @@ class CryptoTraderPyFuncModel(mlflow.pyfunc.PythonModel):
         self.model: MaskablePPO | None = None
         self.vec_normalize: VecNormalize | None = None
         self.env_config: dict[str, Any] = {}
+        self.artifact_paths: dict[str, Path] = {}
 
     def load_context(self, context: mlflow.pyfunc.PythonModelContext) -> None:
         """Load policy checkpoint, frozen VecNormalize stats, and env config."""
+        self.artifact_paths = {k: Path(v) for k, v in context.artifacts.items()}
         config_path = Path(context.artifacts["env_config"])
         self.env_config = json.loads(config_path.read_text(encoding="utf-8"))
         self.model = MaskablePPO.load(context.artifacts["model_zip"])
@@ -346,7 +349,13 @@ class CryptoTraderPyFuncModel(mlflow.pyfunc.PythonModel):
                 )
             )
             stub_vec = DummyVecEnv([lambda: _SpaceStubEnv(obs_dim)])
-            vec_norm = VecNormalize.load(str(vec_path), stub_vec)
+            try:
+                vec_norm = VecNormalize.load(str(vec_path), stub_vec)
+            except AssertionError as exc:
+                stub_vec.close()
+                raise ValueError(
+                    f"Observation dimension mismatch loading VecNormalize for obs_dim={obs_dim}: {exc}"
+                ) from exc
             vec_norm.training = False
             vec_norm.norm_reward = False
             self.vec_normalize = vec_norm
@@ -526,3 +535,72 @@ def load_model_bundle(
     if python_model.model is None:
         raise RuntimeError("Loaded CryptoTraderPyFuncModel has no underlying policy.")
     return python_model.model, python_model.vec_normalize, dict(python_model.env_config)
+
+
+def download_model_bundle_artifacts(
+    run_id: str,
+    dst_dir: str | Path,
+    tracking_uri: str | None = None,
+    *,
+    artifact_path: str = MODEL_ARTIFACT_NAME,
+) -> tuple[Path, Path | None, dict[str, Any]]:
+    """Copy a logged MLflow model bundle's raw artifacts into ``dst_dir``.
+
+    Args:
+        run_id: MLflow run ID containing the logged ``pyfunc`` model bundle.
+        dst_dir: Local directory where ``maskable_ppo_crypto_trader.zip`` and
+            optional ``vec_normalize.pkl`` will be copied.
+        tracking_uri: Optional MLflow tracking URI override.
+        artifact_path: Logged model path within the run (default ``"model"``).
+
+    Returns:
+        Tuple ``(model_zip_path, vec_normalize_path_or_none, env_config)``.
+
+    Raises:
+        FileNotFoundError: If the model checkpoint artifact is missing.
+        TypeError: If the logged model is not a ``CryptoTraderPyFuncModel``.
+    """
+    if tracking_uri is not None:
+        mlflow.set_tracking_uri(tracking_uri)
+    else:
+        mlflow.set_tracking_uri(get_tracking_uri())
+
+    pyfunc_model = mlflow.pyfunc.load_model(f"runs:/{run_id}/{artifact_path}")
+    python_model = pyfunc_model.unwrap_python_model()
+    if not isinstance(python_model, CryptoTraderPyFuncModel):
+        raise TypeError(
+            f"Expected CryptoTraderPyFuncModel, got {type(python_model).__name__}."
+        )
+
+    try:
+        raw_artifacts: dict[str, Path] = {}
+        stored_paths = getattr(python_model, "artifact_paths", None)
+        if stored_paths:
+            raw_artifacts = {k: Path(v) for k, v in stored_paths.items()}
+        else:
+            impl = getattr(pyfunc_model, "_model_impl", None)
+            ctx = getattr(impl, "context", None)
+            if ctx is not None and getattr(ctx, "artifacts", None):
+                raw_artifacts = {k: Path(v) for k, v in ctx.artifacts.items()}
+
+        model_src = raw_artifacts.get("model_zip")
+        if model_src is None or not model_src.exists():
+            raise FileNotFoundError(
+                f"Model checkpoint artifact 'model_zip' not found in MLflow run {run_id}."
+            )
+
+        out_dir = Path(dst_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        model_dst = out_dir / "maskable_ppo_crypto_trader.zip"
+        shutil.copy2(model_src, model_dst)
+
+        vec_dst: Path | None = None
+        vec_src = raw_artifacts.get("vec_normalize")
+        if vec_src is not None and vec_src.exists():
+            vec_dst = out_dir / "vec_normalize.pkl"
+            shutil.copy2(vec_src, vec_dst)
+
+        return model_dst, vec_dst, dict(python_model.env_config)
+    finally:
+        if python_model.vec_normalize is not None:
+            python_model.vec_normalize.close()

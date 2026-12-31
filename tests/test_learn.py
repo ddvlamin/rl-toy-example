@@ -90,3 +90,187 @@ def test_build_training_env_forwards_gbm_kwargs(tmp_path: Path) -> None:
         assert episode_length == int(duration_days * MINUTES_PER_DAY) - start_step - 1
     finally:
         env.close()
+
+
+def test_parse_args_resume_flags() -> None:
+    """Verify learn.py CLI argument parsing for --resume-run-id and options."""
+    from trader.learn import parse_args
+
+    default_args = parse_args([])
+    assert default_args.resume_run_id is None
+    assert default_args.tracking_uri is None
+    assert default_args.reset_num_timesteps is False
+
+    resumed_args = parse_args(
+        [
+            "--resume-run-id",
+            "run-abc",
+            "--tracking-uri",
+            "sqlite:///test.db",
+            "--reset-num-timesteps",
+        ]
+    )
+    assert resumed_args.resume_run_id == "run-abc"
+    assert resumed_args.tracking_uri == "sqlite:///test.db"
+    assert resumed_args.reset_num_timesteps is True
+
+
+def test_build_training_env_restores_vec_normalize_in_training_mode(
+    tmp_path: Path,
+) -> None:
+    """Verify build_training_env loads VecNormalize stats with training=True."""
+    import numpy as np
+
+    scenarios = ("range_bound",)
+    env1, _ = build_training_env(
+        scenarios=scenarios,
+        envs_per_scenario=1,
+        log_dir=tmp_path / "run1",
+        gamma=0.995,
+    )
+    env1.reset()
+    for _ in range(5):
+        env1.step(np.array([0]))
+    saved_mean = env1.obs_rms.mean.copy()
+    saved_count = float(env1.obs_rms.count)
+    stats_path = tmp_path / "vec_normalize.pkl"
+    env1.save(str(stats_path))
+    env1.close()
+
+    env2, _ = build_training_env(
+        scenarios=scenarios,
+        envs_per_scenario=2,
+        log_dir=tmp_path / "run2",
+        gamma=0.994,
+        vec_normalize_path=stats_path,
+    )
+    try:
+        assert env2.training is True
+        assert env2.norm_reward is True
+        assert env2.gamma == pytest.approx(0.994)
+        assert float(env2.obs_rms.count) == pytest.approx(saved_count)
+        np.testing.assert_allclose(env2.obs_rms.mean, saved_mean)
+    finally:
+        env2.close()
+
+    with pytest.raises(FileNotFoundError, match="VecNormalize"):
+        build_training_env(
+            scenarios=scenarios,
+            envs_per_scenario=1,
+            log_dir=tmp_path / "run3",
+            gamma=0.994,
+            vec_normalize_path=tmp_path / "missing.pkl",
+        )
+
+
+def test_prepare_resumed_training_roundtrip_and_mismatch_guard(
+    tmp_path: Path,
+) -> None:
+    """Verify resuming from an MLflow run restores weights, stats, and checks obs_dim."""
+    import mlflow
+    import numpy as np
+
+    from trader.learn import prepare_resumed_training
+    from trader.mlflow_tracking import (
+        build_env_config,
+        configure_mlflow,
+        log_model_bundle,
+    )
+
+    tracking_uri = f"sqlite:///{tmp_path / 'mlflow.db'}"
+    configure_mlflow(tracking_uri=tracking_uri, experiment_name="test-resume")
+
+    scenarios = ("range_bound",)
+    vec_env, _ = build_training_env(
+        scenarios=scenarios,
+        envs_per_scenario=1,
+        log_dir=tmp_path / "logs1",
+        gamma=0.995,
+    )
+    model = MaskablePPO(
+        "MlpPolicy",
+        vec_env,
+        n_steps=4,
+        batch_size=4,
+        n_epochs=1,
+        gamma=0.995,
+        verbose=0,
+        seed=17,
+    )
+    model.learn(total_timesteps=8)
+
+    saved_count = float(vec_env.obs_rms.count)
+    saved_mean = vec_env.obs_rms.mean.copy()
+    model_zip = tmp_path / "maskable_ppo_crypto_trader.zip"
+    vec_path = tmp_path / "vec_normalize.pkl"
+    model.save(str(model_zip))
+    vec_env.save(str(vec_path))
+    feature_names = list(vec_env.get_attr("feature_names")[0])
+    obs_dim = int(model.observation_space.shape[0])
+    vec_env.close()
+
+    env_config = build_env_config(
+        dt=None,
+        decision_interval_steps=1,
+        log_ret_window=10,
+        zscore_window=60,
+        include_sunk_cost_features=False,
+        transaction_fee_percent=0.005,
+        initial_balance=1000.0,
+        feature_names=feature_names,
+        obs_dim=obs_dim,
+        scenarios=scenarios,
+        gbm_kwargs=None,
+    )
+
+    with mlflow.start_run() as run:
+        parent_run_id = run.info.run_id
+        log_model_bundle(
+            model_zip_path=model_zip,
+            env_config=env_config,
+            vec_normalize_path=vec_path,
+        )
+
+    resumed_model, resumed_env, ep_len, resumed_cfg = prepare_resumed_training(
+        resume_run_id=parent_run_id,
+        tracking_uri=tracking_uri,
+        envs_per_scenario=1,
+        log_dir=tmp_path / "logs2",
+        gamma=0.994,
+        learning_rate=linear_schedule(1e-4, 1e-5),
+        dst_dir=tmp_path / "resume_artifacts",
+    )
+    try:
+        assert ep_len > 0
+        assert resumed_cfg["obs_dim"] == obs_dim
+        assert resumed_env.training is True
+        assert resumed_env.norm_reward is True
+        assert float(resumed_env.obs_rms.count) == pytest.approx(saved_count)
+        np.testing.assert_allclose(resumed_env.obs_rms.mean, saved_mean)
+        assert resumed_model.num_timesteps == 8
+
+        resumed_model.learn(total_timesteps=8, reset_num_timesteps=False)
+        assert resumed_model.num_timesteps == 16
+        assert float(resumed_env.obs_rms.count) > saved_count
+    finally:
+        resumed_env.close()
+
+    # Mismatched obs_dim in env_config raises ValueError before training begins
+    bad_cfg = {**env_config, "obs_dim": obs_dim + 5}
+    with mlflow.start_run() as bad_run:
+        bad_run_id = bad_run.info.run_id
+        log_model_bundle(
+            model_zip_path=model_zip,
+            env_config=bad_cfg,
+            vec_normalize_path=vec_path,
+        )
+    with pytest.raises(ValueError, match="Observation dimension mismatch"):
+        prepare_resumed_training(
+            resume_run_id=bad_run_id,
+            tracking_uri=tracking_uri,
+            envs_per_scenario=1,
+            log_dir=tmp_path / "logs3",
+            gamma=0.994,
+            learning_rate=1e-4,
+            dst_dir=tmp_path / "resume_bad",
+        )
