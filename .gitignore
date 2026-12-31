@@ -44,3 +44,7 @@ logs*/
 .vscode
 
 tickets/
+
+# MLflow tracking data and artifacts
+mlruns/
+mlartifacts/
