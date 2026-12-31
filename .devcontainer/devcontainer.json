@@ -43,5 +43,5 @@
         "GOOGLE_GENERATIVE_AI_API_KEY": "${localEnv:GOOGLE_GENERATIVE_AI_API_KEY}"
     },
     "postCreateCommand": "bash .devcontainer/post_setup.sh",
-    "forwardPorts": [8888]
+    "forwardPorts": [8888, 5000]
 }
