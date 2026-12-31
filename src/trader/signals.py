@@ -18,6 +18,7 @@ SMA_SHORT_WINDOW: int = 10
 SMA_LONG_WINDOW: int = 50
 PULLBACK_WINDOW: int = 20
 PULLBACK_MEAN_WINDOW: int = 30
+FAST_REGIME_WINDOW: int = 20
 
 
 def subsample_data(df: pd.DataFrame, freq: str = "h") -> pd.DataFrame:
@@ -81,6 +82,23 @@ def _rolling_std(values: np.ndarray, window: int, ddof: int = 1) -> np.ndarray:
     return result
 
 
+def _compute_rolling_return_moments(
+    log_ret: np.ndarray,
+    window: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute trailing window mean, std, and sample variance of 1-step log returns."""
+    n = log_ret.shape[0]
+    roll_mean = np.full(n, np.nan, dtype=np.float64)
+    roll_std = np.full(n, np.nan, dtype=np.float64)
+    roll_var = np.full(n, np.nan, dtype=np.float64)
+    if n > window:
+        w_views = sliding_window_view(log_ret[1:], window_shape=window)
+        roll_mean[window:] = w_views.mean(axis=1)
+        roll_var[window:] = w_views.var(axis=1, ddof=1)
+        roll_std[window:] = np.sqrt(roll_var[window:])
+    return roll_mean, roll_std, roll_var
+
+
 def _compute_log_return_stats(
     prices_arr: np.ndarray,
     zscore_window: int,
@@ -92,15 +110,9 @@ def _compute_log_return_stats(
     if n > 1:
         log_ret[1:] = np.diff(log_prices)
 
-    roll_mean = np.full(n, np.nan, dtype=np.float64)
-    roll_std = np.full(n, np.nan, dtype=np.float64)
-    roll_var = np.full(n, np.nan, dtype=np.float64)
-    if n > zscore_window:
-        w_views = sliding_window_view(log_ret[1:], window_shape=zscore_window)
-        roll_mean[zscore_window:] = w_views.mean(axis=1)
-        roll_var[zscore_window:] = w_views.var(axis=1, ddof=1)
-        roll_std[zscore_window:] = np.sqrt(roll_var[zscore_window:])
-
+    roll_mean, roll_std, roll_var = _compute_rolling_return_moments(
+        log_ret, window=zscore_window
+    )
     return log_prices, log_ret, roll_mean, roll_std, roll_var
 
 
@@ -139,6 +151,82 @@ def _compute_log_variance_ratio(
         )
 
     vr_q = (var_q + lag * VR_EPSILON) / (lag * (var_1 + VR_EPSILON))
+    return np.clip(np.log(vr_q), -1.0, 1.0)
+
+
+def _compute_expanding_variance(values: np.ndarray) -> np.ndarray:
+    """Compute causal expanding sample variance (ddof=1) for a 1D array."""
+    m = values.shape[0]
+    result = np.full(m, np.nan, dtype=np.float64)
+    if m < 2:
+        return result
+    shifted = values - values[0]
+    counts = np.arange(1, m + 1, dtype=np.float64)
+    csum = np.cumsum(shifted)
+    csum_sq = np.cumsum(shifted * shifted)
+    num = csum_sq[1:] - (csum[1:] * csum[1:]) / counts[1:]
+    result[1:] = np.maximum(num / (counts[1:] - 1.0), 0.0)
+    return result
+
+
+def _compute_rolling_autocorr_1(
+    log_ret: np.ndarray,
+    window: int,
+) -> np.ndarray:
+    """Compute causal trailing lag-1 autocorrelation of 1-step log returns."""
+    n = log_ret.shape[0]
+    result = np.full(n, np.nan, dtype=np.float64)
+    if n > window:
+        views = sliding_window_view(log_ret[1:], window_shape=window)
+        u = views[:, :-1]
+        v = views[:, 1:]
+        u_c = u - u.mean(axis=1, keepdims=True)
+        v_c = v - v.mean(axis=1, keepdims=True)
+        num = np.sum(u_c * v_c, axis=1)
+        den = (
+            np.sqrt(np.sum(u_c * u_c, axis=1) * np.sum(v_c * v_c, axis=1))
+            + VR_EPSILON
+        )
+        result[window:] = np.clip(num / den, -1.0, 1.0)
+    return result
+
+
+def _compute_expanding_autocorr_1(log_ret: np.ndarray) -> np.ndarray:
+    """Compute causal expanding lag-1 autocorrelation of 1-step log returns."""
+    n = log_ret.shape[0]
+    result = np.full(n, np.nan, dtype=np.float64)
+    if n <= 3:
+        return result
+    u = log_ret[1:-1]
+    v = log_ret[2:]
+    du = u - u[0]
+    dv = v - v[0]
+    counts = np.arange(1, u.shape[0] + 1, dtype=np.float64)
+    su = np.cumsum(du)
+    sv = np.cumsum(dv)
+    su2 = np.cumsum(du * du)
+    sv2 = np.cumsum(dv * dv)
+    suv = np.cumsum(du * dv)
+    cov_num = suv[1:] - (su[1:] * sv[1:]) / counts[1:]
+    var_u = np.maximum(su2[1:] - (su[1:] * su[1:]) / counts[1:], 0.0)
+    var_v = np.maximum(sv2[1:] - (sv[1:] * sv[1:]) / counts[1:], 0.0)
+    result[3:] = np.clip(cov_num / (np.sqrt(var_u * var_v) + VR_EPSILON), -1.0, 1.0)
+    return result
+
+
+def _compute_expanding_log_variance_ratio(
+    log_prices: np.ndarray,
+    exp_var_1: np.ndarray,
+    lag: int = VR_LAG,
+) -> np.ndarray:
+    """Compute clipped causal expanding log q-step Variance Ratio."""
+    n = log_prices.shape[0]
+    exp_var_q = np.full(n, np.nan, dtype=np.float64)
+    if n > lag + 1:
+        r_q = log_prices[lag:] - log_prices[:-lag]
+        exp_var_q[lag + 1 :] = _compute_expanding_variance(r_q)[1:]
+
+    vr_q = (exp_var_q + lag * VR_EPSILON) / (lag * (exp_var_1 + VR_EPSILON))
     return np.clip(np.log(vr_q), -1.0, 1.0)
 
 
@@ -202,18 +290,23 @@ def compute_stationary_price_features(
     4. Fractional distances from 10/50-period SMAs and 10/50 SMA spread.
     5. Causal regime-detection features: clipped log 5-step Variance Ratio
        (``log_vr_5``), clipped trailing drift-to-noise ratio
-       (``drift_to_noise``), and trailing 30-step mean of 20-period fractional
-       pullback (``mean_pullback_20``).
+       (``drift_to_noise``), trailing 30-step mean of 20-period fractional
+       pullback (``mean_pullback_20``), fast 20-step regime features
+       (``log_vr_5_20``, ``drift_to_noise_20``), realized volatility
+       (``roll_std_20``, ``roll_std``, ``exp_std``), lag-1 return
+       autocorrelation (``autocorr_1``, ``exp_autocorr_1``), and expanding
+       log Variance Ratio (``exp_log_vr_5``).
 
     Args:
         prices: Strictly positive, finite 1D sequence of asset prices.
         log_ret_window: Lookback horizon ``k`` for stacked log returns.
         zscore_window: Trailing estimation window ``W`` (``W >= k``) for
-            log-return Z-score, ``log_vr_5``, and ``drift_to_noise``.
+            log-return Z-score, ``log_vr_5``, ``drift_to_noise``, ``roll_std``,
+            and ``autocorr_1``.
 
     Returns:
         A tuple ``(feature_matrix, feature_names, start_step)`` where
-        ``feature_matrix`` has shape ``(len(prices), log_ret_window + 8)`` with
+        ``feature_matrix`` has shape ``(len(prices), log_ret_window + 16)`` with
         warmup rows ``[:start_step]`` containing ``NaN`` and rows ``[start_step:]``
         guaranteed finite.
     """
@@ -248,6 +341,23 @@ def compute_stationary_price_features(
         pullback_window=PULLBACK_WINDOW,
         mean_window=PULLBACK_MEAN_WINDOW,
     )
+    roll_mean_20, roll_std_20, var_1_20 = _compute_rolling_return_moments(
+        log_ret, window=FAST_REGIME_WINDOW
+    )
+    log_vr_5_20 = _compute_log_variance_ratio(
+        log_prices, var_1_20, zscore_window=FAST_REGIME_WINDOW, lag=VR_LAG
+    )
+    drift_to_noise_20 = np.clip(roll_mean_20 / (roll_std_20 + EPSILON), -1.0, 1.0)
+
+    exp_var_1 = np.full(prices_arr.shape[0], np.nan, dtype=np.float64)
+    if prices_arr.shape[0] > 2:
+        exp_var_1[2:] = _compute_expanding_variance(log_ret[1:])[1:]
+    exp_std = np.sqrt(exp_var_1)
+    autocorr_1 = _compute_rolling_autocorr_1(log_ret, window=zscore_window)
+    exp_autocorr_1 = _compute_expanding_autocorr_1(log_ret)
+    exp_log_vr_5 = _compute_expanding_log_variance_ratio(
+        log_prices, exp_var_1, lag=VR_LAG
+    )
 
     feature_matrix = np.column_stack(
         [
@@ -260,6 +370,14 @@ def compute_stationary_price_features(
             log_vr_5,
             drift_to_noise,
             mean_pullback_20,
+            log_vr_5_20,
+            drift_to_noise_20,
+            roll_std_20,
+            roll_std,
+            exp_std,
+            autocorr_1,
+            exp_autocorr_1,
+            exp_log_vr_5,
         ]
     )
     feature_names = [
@@ -273,14 +391,24 @@ def compute_stationary_price_features(
         "log_vr_5",
         "drift_to_noise",
         "mean_pullback_20",
+        "log_vr_5_20",
+        "drift_to_noise_20",
+        "roll_std_20",
+        "roll_std",
+        "exp_std",
+        "autocorr_1",
+        "exp_autocorr_1",
+        "exp_log_vr_5",
     ]
     start_step = max(
         zscore_window,
+        FAST_REGIME_WINDOW,
         RSI_WINDOW,
         BB_WINDOW - 1,
         SMA_SHORT_WINDOW - 1,
         SMA_LONG_WINDOW - 1,
         PULLBACK_WINDOW + PULLBACK_MEAN_WINDOW - 2,
+        VR_LAG + 1,
     )
     return feature_matrix, feature_names, start_step
 

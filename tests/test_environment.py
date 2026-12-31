@@ -84,28 +84,31 @@ def test_observation_space_and_cash_hold_zero_reward() -> None:
         log_ret_window=10,
         zscore_window=60,
     )
-    assert env.observation_space.shape == (22,)
+    assert env.observation_space.shape == (27,)
     assert env.observation_space.dtype == np.float32
     assert env.start_step == 60
     assert env.episode_length == 130 - 60 - 1
-    assert env.feature_names[-7:-4] == [
+    assert env.feature_names[-12:] == [
         "log_vr_5",
         "drift_to_noise",
         "mean_pullback_20",
-    ]
-    assert env.feature_names[-4:] == [
+        "log_vr_5_20",
+        "drift_to_noise_20",
+        "roll_std_20",
+        "roll_std",
+        "exp_std",
+        "autocorr_1",
+        "exp_autocorr_1",
+        "exp_log_vr_5",
         "position",
-        "unrealized_pnl",
-        "rel_to_last_sell",
-        "holding_steps_norm",
     ]
 
     obs, info = env.reset()
     assert info == {}
     np.testing.assert_allclose(
-        obs[:18], expected_price_df.iloc[0].to_numpy(dtype=np.float32), atol=1e-6
+        obs[:26], expected_price_df.iloc[0].to_numpy(dtype=np.float32), atol=1e-6
     )
-    np.testing.assert_allclose(obs[18:], np.zeros(4, dtype=np.float32))
+    np.testing.assert_allclose(obs[26:], np.zeros(1, dtype=np.float32))
 
     step_idx = 0
     terminated = False
@@ -116,11 +119,11 @@ def test_observation_space_and_cash_hold_zero_reward() -> None:
         assert not truncated
         assert "is_success" in step_info
         np.testing.assert_allclose(
-            obs[:18],
+            obs[:26],
             expected_price_df.iloc[step_idx].to_numpy(dtype=np.float32),
             atol=1e-6,
         )
-        np.testing.assert_allclose(obs[18:], np.zeros(4, dtype=np.float32))
+        np.testing.assert_allclose(obs[26:], np.zeros(1, dtype=np.float32))
 
     assert step_idx == env.episode_length
 
@@ -199,7 +202,7 @@ def test_condition_aware_shaping_buy_above_last_sell() -> None:
     obs_rebuy, rew_rebuy, _, _, _ = env.step(int(Actions.Buy))
 
     assert rew_rebuy == pytest.approx(-0.015 - 0.0001, abs=1e-12)
-    assert obs_rebuy[18] == pytest.approx(1.0)
+    assert obs_rebuy[26] == pytest.approx(1.0)
 
     # Unmasked direct Buy while already holding is a safe no-op (only holding penalty)
     holdings_before = env.crypto_holdings
@@ -211,8 +214,23 @@ def test_condition_aware_shaping_buy_above_last_sell() -> None:
 
 
 def test_endogenous_portfolio_features_lifecycle() -> None:
-    """Verify position, unrealized_pnl, rel_to_last_sell, and holding_steps_norm."""
+    """Verify opt-in sunk-cost features and default position-only observation."""
     prices = _make_prices(120, seed=42)
+    env_minimal = CryptoTraderEnv(
+        initial_balance=1000.0,
+        crypto_prices=prices,
+        transaction_fee_percent=0.01,
+        log_ret_window=10,
+        zscore_window=60,
+    )
+    obs_min0, _ = env_minimal.reset()
+    assert obs_min0.shape == (27,)
+    assert obs_min0[26] == pytest.approx(0.0)
+    obs_min_buy, _, _, _, _ = env_minimal.step(int(Actions.Buy))
+    assert obs_min_buy[26] == pytest.approx(1.0)
+    obs_min_sell, _, _, _, _ = env_minimal.step(int(Actions.Sell))
+    assert obs_min_sell[26] == pytest.approx(0.0)
+
     env = CryptoTraderEnv(
         initial_balance=1000.0,
         crypto_prices=prices,
@@ -220,34 +238,36 @@ def test_endogenous_portfolio_features_lifecycle() -> None:
         log_ret_window=10,
         zscore_window=60,
         max_holding_steps=100,
+        include_sunk_cost_features=True,
     )
+    assert env.observation_space.shape == (30,)
     obs0, _ = env.reset()
-    np.testing.assert_allclose(obs0[18:], np.zeros(4, dtype=np.float32))
+    np.testing.assert_allclose(obs0[26:], np.zeros(4, dtype=np.float32))
 
     entry_price = float(prices[env.current_step])
     obs_buy, _, _, _, _ = env.step(int(Actions.Buy))
     price_1 = float(prices[env.current_step])
-    assert obs_buy[18] == pytest.approx(1.0)
-    assert obs_buy[19] == pytest.approx((price_1 - entry_price) / entry_price, abs=1e-6)
-    assert obs_buy[20] == pytest.approx(0.0)
-    assert obs_buy[21] == pytest.approx(0.01, abs=1e-6)
+    assert obs_buy[26] == pytest.approx(1.0)
+    assert obs_buy[27] == pytest.approx((price_1 - entry_price) / entry_price, abs=1e-6)
+    assert obs_buy[28] == pytest.approx(0.0)
+    assert obs_buy[29] == pytest.approx(0.01, abs=1e-6)
 
     for _ in range(11):
         obs_12, _, _, _, _ = env.step(int(Actions.Hold))
     price_12 = float(prices[env.current_step])
-    assert obs_12[18] == pytest.approx(1.0)
-    assert obs_12[19] == pytest.approx((price_12 - entry_price) / entry_price, abs=1e-6)
-    assert obs_12[21] == pytest.approx(0.12, abs=1e-6)
+    assert obs_12[26] == pytest.approx(1.0)
+    assert obs_12[27] == pytest.approx((price_12 - entry_price) / entry_price, abs=1e-6)
+    assert obs_12[29] == pytest.approx(0.12, abs=1e-6)
 
     sell_price = float(prices[env.current_step])
     obs_sell, _, _, _, _ = env.step(int(Actions.Sell))
     price_after_sell = float(prices[env.current_step])
-    assert obs_sell[18] == pytest.approx(0.0)
-    assert obs_sell[19] == pytest.approx(0.0)
-    assert obs_sell[20] == pytest.approx(
+    assert obs_sell[26] == pytest.approx(0.0)
+    assert obs_sell[27] == pytest.approx(0.0)
+    assert obs_sell[28] == pytest.approx(
         (price_after_sell - sell_price) / sell_price, abs=1e-6
     )
-    assert obs_sell[21] == pytest.approx(0.0)
+    assert obs_sell[29] == pytest.approx(0.0)
 
     with pytest.raises(ValueError, match="Invalid action"):
         env.step(99)
@@ -640,6 +660,35 @@ def test_custom_success_functions_and_baseline_value() -> None:
     assert info_bear_bh["baseline_value"] == pytest.approx(792.0)
     assert info_bear_bh["is_success"] is True
     assert info_bear_init["is_success"] is False
+
+    # Pure Buy-and-Hold matches fee-adjusted baseline within float rounding -> True
+    for terminal_price in (137.37, 121.28, 73.19, 100.0):
+        bh_prices = np.linspace(95.0, 100.0, 65)
+        bh_prices[60:] = np.linspace(100.0, terminal_price, 5)
+        env_exact = CryptoTraderEnv(
+            initial_balance=1000.0,
+            crypto_prices=bh_prices,
+            transaction_fee_percent=0.005,
+            success_fn=success_vs_buy_and_hold,
+        )
+        env_exact.reset()
+        _, _, terminated, _, info_exact = env_exact.step(int(Actions.Buy))
+        while not terminated:
+            _, _, terminated, _, info_exact = env_exact.step(int(Actions.Hold))
+        assert info_exact["is_success"] is True
+
+    # Zero-fee Pure Buy-and-Hold matches gross Buy-and-Hold -> True
+    env_gross_exact = CryptoTraderEnv(
+        initial_balance=1000.0,
+        crypto_prices=bull_prices,
+        transaction_fee_percent=0.0,
+        success_fn=success_vs_gross_buy_and_hold,
+    )
+    env_gross_exact.reset()
+    _, _, terminated, _, info_gross_exact = env_gross_exact.step(int(Actions.Buy))
+    while not terminated:
+        _, _, terminated, _, info_gross_exact = env_gross_exact.step(int(Actions.Hold))
+    assert info_gross_exact["is_success"] is True
 
 
 def test_custom_reward_functions_step_excess_and_hybrid_terminal() -> None:

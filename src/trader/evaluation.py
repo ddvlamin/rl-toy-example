@@ -1,46 +1,284 @@
-"""Evaluation script for a trained MaskablePPO cryptocurrency trading agent."""
+"""Evaluation utilities and CLI for a trained MaskablePPO cryptocurrency agent."""
 
 from __future__ import annotations
 
 import logging
+import math
+from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pandas as pd
 from sb3_contrib import MaskablePPO
 from sb3_contrib.common.maskable.utils import get_action_masks
-from stable_baselines3.common.vec_env import DummyVecEnv
+from stable_baselines3.common.vec_env import DummyVecEnv, VecEnv, VecNormalize
 
 from trader.environment import (
+    SUCCESS_REL_TOL,
     Actions,
     CryptoTraderEnv,
-    reward_hybrid_terminal_excess,
     success_vs_buy_and_hold,
 )
-from trader.random_walk import GBM_SCENARIOS
+from trader.random_walk import GBM_SCENARIOS, generate_gbm_regimes
+from trader.rewards import reward_step_excess_log_return
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_MODEL_PATH: Path = Path("maskable_ppo_crypto_trader.zip")
+DEFAULT_VEC_NORMALIZE_PATH: Path = Path("vec_normalize.pkl")
 
-def evaluate_scenario(model: MaskablePPO, scenario_name: str) -> dict[str, Any]:
+
+def _load_frozen_vec_normalize(
+    stats_path: str | Path,
+    sample_env: CryptoTraderEnv,
+) -> VecNormalize:
+    """Load saved VecNormalize statistics in frozen evaluation mode.
+
+    Args:
+        stats_path: Path to a serialized ``VecNormalize`` pickle file.
+        sample_env: Representative ``CryptoTraderEnv`` matching observation shape.
+
+    Returns:
+        Frozen ``VecNormalize`` wrapper (``training=False``, ``norm_reward=False``).
+    """
+    dummy_env = DummyVecEnv([lambda: sample_env])
+    vec_norm = VecNormalize.load(str(stats_path), dummy_env)
+    vec_norm.training = False
+    vec_norm.norm_reward = False
+    return vec_norm
+
+
+def evaluate_scenarios_batch(
+    policy: MaskablePPO,
+    scenarios: Sequence[str] | None = None,
+    n_episodes: int = 100,
+    seed: int = 42,
+    *,
+    initial_balance: float = 1000.0,
+    transaction_fee_percent: float = 0.005,
+    log_ret_window: int = 10,
+    zscore_window: int = 60,
+    include_sunk_cost_features: bool = False,
+    vec_normalize: VecNormalize | None = None,
+    vec_normalize_path: str | Path | None = None,
+) -> pd.DataFrame:
+    """Run batched deterministic evaluation across GBM market scenarios.
+
+    Args:
+        policy: Trained ``MaskablePPO`` policy.
+        scenarios: Scenario names from ``GBM_SCENARIOS`` (defaults to all four).
+        n_episodes: Number of independent simulated episodes per scenario.
+        seed: Base random seed for reproducible GBM trajectory generation.
+        initial_balance: Starting fiat balance per episode.
+        transaction_fee_percent: Proportional per-side trading fee.
+        log_ret_window: Lookback horizon ``k`` for rolling normalized log returns.
+        zscore_window: Trailing estimation window ``W`` for price features.
+        include_sunk_cost_features: Whether observations include sunk-cost features.
+        vec_normalize: Optional live ``VecNormalize`` instance whose ``obs_rms``
+            is used (without mutation) to normalize observations.
+        vec_normalize_path: Optional path to a saved ``VecNormalize`` pickle file,
+            used when ``vec_normalize`` is ``None`` and the path exists.
+
+    Returns:
+        DataFrame with one row per simulated episode across all scenarios.
+    """
+    scenario_list = (
+        tuple(GBM_SCENARIOS.keys()) if scenarios is None else tuple(scenarios)
+    )
+    rng = np.random.default_rng(seed)
+    loaded_norm: VecNormalize | None = vec_normalize
+    owns_loaded_norm = False
+
+    rows: list[dict[str, Any]] = []
+    try:
+        for scenario_name in scenario_list:
+            scenario_params = GBM_SCENARIOS[scenario_name]
+            envs: list[CryptoTraderEnv] = [
+                CryptoTraderEnv(
+                    initial_balance=initial_balance,
+                    crypto_prices=generate_gbm_regimes(**scenario_params, seed=rng)[
+                        "close_eur"
+                    ].to_numpy(),
+                    transaction_fee_percent=transaction_fee_percent,
+                    log_ret_window=log_ret_window,
+                    zscore_window=zscore_window,
+                    target_profit=0.0,
+                    below_target_penalty=0.0,
+                    buy_above_last_sell_penalty=0.0,
+                    holding_penalty=0.0,
+                    reward_fn=reward_step_excess_log_return,
+                    success_fn=success_vs_buy_and_hold,
+                    include_sunk_cost_features=include_sunk_cost_features,
+                )
+                for _ in range(n_episodes)
+            ]
+
+            if (
+                loaded_norm is None
+                and vec_normalize_path is not None
+                and Path(vec_normalize_path).exists()
+            ):
+                loaded_norm = _load_frozen_vec_normalize(vec_normalize_path, envs[0])
+                owns_loaded_norm = True
+
+            obs_batch = np.stack([env.reset()[0] for env in envs], axis=0)
+            active = np.ones(n_episodes, dtype=bool)
+            trade_counts = np.zeros(n_episodes, dtype=np.int64)
+            in_pos_steps = np.zeros(n_episodes, dtype=np.int64)
+            total_steps = np.zeros(n_episodes, dtype=np.int64)
+            terminal_infos: list[dict[str, float]] = [{} for _ in range(n_episodes)]
+
+            while np.any(active):
+                active_indices = np.flatnonzero(active)
+                active_obs = obs_batch[active_indices]
+                if loaded_norm is not None and loaded_norm.norm_obs:
+                    model_obs = loaded_norm.normalize_obs(active_obs)
+                else:
+                    model_obs = active_obs
+                masks = np.stack(
+                    [envs[idx].action_masks() for idx in active_indices], axis=0
+                )
+                actions, _ = policy.predict(
+                    model_obs, deterministic=True, action_masks=masks
+                )
+
+                for local_idx, env_idx in enumerate(active_indices):
+                    env = envs[int(env_idx)]
+                    was_in_pos = env.crypto_holdings > 0.0
+                    in_pos_steps[int(env_idx)] += int(was_in_pos)
+                    total_steps[int(env_idx)] += 1
+                    act = int(actions[local_idx])
+                    if (act == int(Actions.Buy) and not was_in_pos) or (
+                        act == int(Actions.Sell) and was_in_pos
+                    ):
+                        trade_counts[int(env_idx)] += 1
+
+                    next_obs, _, terminated, truncated, info = env.step(act)
+                    obs_batch[int(env_idx)] = next_obs
+                    if terminated or truncated:
+                        active[int(env_idx)] = False
+                        terminal_infos[int(env_idx)] = {
+                            "model_final_value": float(info["portfolio_value"]),
+                            "buy_and_hold_final_value": float(info["baseline_value"]),
+                        }
+
+            for ep_idx, t_info in enumerate(terminal_infos):
+                model_val = t_info["model_final_value"]
+                bh_val = t_info["buy_and_hold_final_value"]
+                steps = max(int(total_steps[ep_idx]), 1)
+                rows.append(
+                    {
+                        "scenario": scenario_name,
+                        "episode": ep_idx,
+                        "model_final_value": model_val,
+                        "buy_and_hold_final_value": bh_val,
+                        "excess_log_return": math.log(model_val / bh_val),
+                        "trades": int(trade_counts[ep_idx]),
+                        "in_position_frac": float(in_pos_steps[ep_idx]) / float(steps),
+                    }
+                )
+    finally:
+        if owns_loaded_norm and loaded_norm is not None:
+            loaded_norm.close()
+
+    return pd.DataFrame(rows)
+
+
+def summarize_evaluation_results(
+    results_df: pd.DataFrame,
+    initial_balance: float = 1000.0,
+) -> pd.DataFrame:
+    """Aggregate per-episode evaluation outcomes into a per-scenario summary table.
+
+    Args:
+        results_df: Output DataFrame from ``evaluate_scenarios_batch``.
+        initial_balance: Episode starting fiat balance.
+
+    Returns:
+        DataFrame indexed by scenario with win rates, mean values, excess return,
+        and average trade counts.
+    """
+    at_least_bh = results_df["model_final_value"] >= (
+        results_df["buy_and_hold_final_value"] * (1.0 - SUCCESS_REL_TOL)
+    )
+    strict_beat_bh = results_df["model_final_value"] > (
+        results_df["buy_and_hold_final_value"] * (1.0 + SUCCESS_REL_TOL)
+    )
+    bh_above_start = results_df["buy_and_hold_final_value"] > initial_balance
+    at_least_start = results_df["model_final_value"] >= initial_balance
+    at_least_start_and_bh = at_least_start & at_least_bh
+
+    enriched = results_df.assign(
+        **{
+            "Model >= Buy & Hold (%)": at_least_bh.astype(np.float64) * 100.0,
+            "Model > Buy & Hold (%)": strict_beat_bh.astype(np.float64) * 100.0,
+            "B&H > Starting Value (%)": bh_above_start.astype(np.float64) * 100.0,
+            "Model >= Starting Value (%)": at_least_start.astype(np.float64) * 100.0,
+            "Model >= Start & B&H (%)": at_least_start_and_bh.astype(np.float64)
+            * 100.0,
+            "Mean Excess Log-Ret": results_df["excess_log_return"].astype(np.float64),
+            "Mean Final Value": results_df["model_final_value"].astype(np.float64),
+            "Mean B&H Value": results_df["buy_and_hold_final_value"].astype(np.float64),
+            "Avg Trades": results_df["trades"].astype(np.float64),
+        }
+    )
+    cols = [
+        "Model >= Buy & Hold (%)",
+        "Model > Buy & Hold (%)",
+        "B&H > Starting Value (%)",
+        "Model >= Starting Value (%)",
+        "Model >= Start & B&H (%)",
+        "Mean Excess Log-Ret",
+        "Mean Final Value",
+        "Mean B&H Value",
+        "Avg Trades",
+    ]
+    summary_df = enriched.groupby("scenario", sort=False)[cols].mean().round(4)
+    summary_df.index.name = "Scenario"
+    return summary_df
+
+
+def evaluate_scenario(
+    model: MaskablePPO,
+    scenario_name: str,
+    *,
+    transaction_fee_percent: float = 0.005,
+    vec_normalize_path: str | Path | None = DEFAULT_VEC_NORMALIZE_PATH,
+) -> dict[str, Any]:
     """Run one deterministic evaluation episode for a single GBM scenario.
 
     Args:
         model: Loaded MaskablePPO policy to evaluate.
         scenario_name: Preset scenario key from ``GBM_SCENARIOS``.
+        transaction_fee_percent: Proportional per-side trading fee.
+        vec_normalize_path: Optional path to saved ``VecNormalize`` stats.
 
     Returns:
         Terminal step ``info`` dictionary from the completed episode.
     """
     base_env = CryptoTraderEnv(
         initial_balance=1000.0,
-        transaction_fee_percent=0.001,
+        transaction_fee_percent=transaction_fee_percent,
         log_ret_window=10,
         zscore_window=60,
+        target_profit=0.0,
+        below_target_penalty=0.0,
+        buy_above_last_sell_penalty=0.0,
+        holding_penalty=0.0,
         gbm_scenarios=(scenario_name,),
-        reward_fn=reward_hybrid_terminal_excess,
+        reward_fn=reward_step_excess_log_return,
         success_fn=success_vs_buy_and_hold,
     )
-    eval_env = DummyVecEnv([lambda: base_env])
+    raw_env = DummyVecEnv([lambda: base_env])
+    eval_env: VecEnv
+    if vec_normalize_path is not None and Path(vec_normalize_path).exists():
+        vec_norm = VecNormalize.load(str(vec_normalize_path), raw_env)
+        vec_norm.training = False
+        vec_norm.norm_reward = False
+        eval_env = vec_norm
+    else:
+        eval_env = raw_env
 
     obs = eval_env.reset()
     done = False
@@ -51,7 +289,7 @@ def evaluate_scenario(model: MaskablePPO, scenario_name: str) -> dict[str, Any]:
         action_enum = Actions(int(action[0]))
         step_obs, _, dones, infos = eval_env.step(action)
         if not isinstance(step_obs, np.ndarray):
-            raise TypeError("Expected Box ndarray observation from DummyVecEnv.")
+            raise TypeError("Expected Box ndarray observation from VecEnv.")
         obs = step_obs
         done = bool(dones[0])
         terminal_info = infos[0]
@@ -66,7 +304,7 @@ def evaluate_scenario(model: MaskablePPO, scenario_name: str) -> dict[str, Any]:
     logger.info(
         "Evaluation finished | Scenario: %s | Step: %s | Balance: %.2f | "
         "Holdings: %.6f | Price: %.2f | Final Portfolio Value: %.2f | "
-        "Buy & Hold Baseline: %.2f | Beat B&H: %s",
+        "Buy & Hold Baseline: %.2f | Beat/Match B&H: %s",
         scenario_name,
         terminal_info.get("step"),
         float(terminal_info.get("balance", 0.0)),
@@ -83,14 +321,18 @@ def evaluate_scenario(model: MaskablePPO, scenario_name: str) -> dict[str, Any]:
 def main() -> None:
     """Evaluate a saved MaskablePPO policy across all four GBM market scenarios."""
     logging.basicConfig(level=logging.INFO)
-
-    logger.info(
-        "Evaluating saved MaskablePPO policy across GBM scenarios: %s.",
-        list(GBM_SCENARIOS),
+    model = MaskablePPO.load(str(DEFAULT_MODEL_PATH))
+    vec_path = (
+        DEFAULT_VEC_NORMALIZE_PATH if DEFAULT_VEC_NORMALIZE_PATH.exists() else None
     )
-    model = MaskablePPO.load("maskable_ppo_crypto_trader")
-    for scenario_name in GBM_SCENARIOS:
-        evaluate_scenario(model, scenario_name)
+    results_df = evaluate_scenarios_batch(
+        policy=model,
+        n_episodes=500,
+        seed=42,
+        vec_normalize_path=vec_path,
+    )
+    summary_df = summarize_evaluation_results(results_df, initial_balance=1000.0)
+    logger.info("\n%s", summary_df.to_string())
 
 
 if __name__ == "__main__":

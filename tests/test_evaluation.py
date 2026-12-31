@@ -1,0 +1,81 @@
+"""Unit tests for batched multi-scenario evaluation with VecNormalize support."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+from sb3_contrib import MaskablePPO
+
+from trader.evaluation import evaluate_scenarios_batch, summarize_evaluation_results
+from trader.learn import build_training_env
+from trader.random_walk import GBM_SCENARIOS
+
+
+def test_evaluate_scenarios_batch_with_vec_normalize(tmp_path: Path) -> None:
+    """Verify batched multi-scenario evaluation applies VecNormalize stats cleanly."""
+    scenarios = tuple(GBM_SCENARIOS.keys())
+    vec_env, _ = build_training_env(
+        scenarios=scenarios,
+        envs_per_scenario=1,
+        log_dir=tmp_path,
+        gamma=0.995,
+    )
+    model = MaskablePPO(
+        "MlpPolicy",
+        vec_env,
+        n_steps=4,
+        batch_size=8,
+        n_epochs=1,
+        gamma=0.995,
+        verbose=0,
+        seed=7,
+    )
+    model.learn(total_timesteps=16)
+
+    stats_path = tmp_path / "vec_normalize.pkl"
+    vec_env.save(str(stats_path))
+    vec_env.close()
+
+    results_df = evaluate_scenarios_batch(
+        policy=model,
+        scenarios=scenarios,
+        n_episodes=3,
+        seed=42,
+        vec_normalize=vec_env,
+    )
+    assert len(results_df) == 3 * len(scenarios)
+    expected_cols = {
+        "scenario",
+        "episode",
+        "model_final_value",
+        "buy_and_hold_final_value",
+        "excess_log_return",
+        "trades",
+        "in_position_frac",
+    }
+    assert expected_cols.issubset(results_df.columns)
+    assert np.all(np.isfinite(results_df["model_final_value"].to_numpy()))
+    assert np.all(results_df["trades"].to_numpy() >= 0)
+
+    summary_df = summarize_evaluation_results(results_df, initial_balance=1000.0)
+    assert list(summary_df.index) == list(scenarios)
+    assert "Model >= Buy & Hold (%)" in summary_df.columns
+    assert "Mean Excess Log-Ret" in summary_df.columns
+    assert "Model >= Start & B&H (%)" in summary_df.columns
+    assert "Avg Trades" in summary_df.columns
+
+    # Verify loading from saved VecNormalize file produces identical deterministic output
+    results_from_file = evaluate_scenarios_batch(
+        policy=model,
+        scenarios=scenarios,
+        n_episodes=3,
+        seed=42,
+        vec_normalize_path=stats_path,
+    )
+    np.testing.assert_allclose(
+        results_df["model_final_value"].to_numpy(),
+        results_from_file["model_final_value"].to_numpy(),
+        rtol=1e-12,
+        atol=1e-12,
+    )
