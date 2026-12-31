@@ -107,3 +107,39 @@ def test_scenario_validation_callback_with_minute_gbm_kwargs(tmp_path: Path) -> 
     assert list(val_cb.last_summary.index) == list(scenarios)
     assert best_model_path.with_suffix(".zip").exists()
     assert best_vec_path.exists()
+
+
+def test_entropy_schedule_callback_respects_start_timesteps_on_resume(
+    tmp_path: Path,
+) -> None:
+    """Verify EntropyScheduleCallback anneals over [start_timesteps, start+total] on resume."""
+    vec_env, _ = build_training_env(
+        scenarios=("range_bound",),
+        envs_per_scenario=1,
+        log_dir=tmp_path,
+        gamma=0.995,
+    )
+    model = MaskablePPO(
+        "MlpPolicy",
+        vec_env,
+        n_steps=4,
+        batch_size=4,
+        n_epochs=1,
+        gamma=0.995,
+        ent_coef=0.015,
+        verbose=0,
+        seed=9,
+    )
+    model.learn(total_timesteps=16)
+    assert model.num_timesteps == 16
+
+    ent_cb = EntropyScheduleCallback(
+        initial_ent_coef=0.0005,
+        final_ent_coef=0.0001,
+        total_timesteps=8,
+        start_timesteps=16,
+    )
+    model.learn(total_timesteps=8, callback=ent_cb, reset_num_timesteps=False)
+    assert model.num_timesteps == 24
+    assert model.ent_coef == pytest.approx(0.0001, abs=1e-9)
+    vec_env.close()
