@@ -9,8 +9,22 @@ import pytest
 from sb3_contrib import MaskablePPO
 from stable_baselines3.common.vec_env import VecNormalize
 
-from trader.learn import build_training_env, linear_schedule
+from trader.learn import build_training_env, compute_eval_freq, linear_schedule
 from trader.random_walk import GBM_SCENARIOS
+
+
+def test_compute_eval_freq_scales_with_episodes_and_snaps_to_rollout() -> None:
+    """Verify compute_eval_freq converts episode interval to rollout-aligned steps."""
+    # Exact multiple: 4 episodes * 505,439 = 2,021,756 -> nearest 16,384 is 2,015,232
+    assert compute_eval_freq(4, 505_439, 16_384) == 2_015_232
+    # Never returns less than one full rollout
+    assert compute_eval_freq(1, 294, 16_384) == 16_384
+    with pytest.raises(ValueError, match="eval_every_n_episodes"):
+        compute_eval_freq(0, 500, 16_384)
+    with pytest.raises(ValueError, match="episode_length"):
+        compute_eval_freq(1, 0, 16_384)
+    with pytest.raises(ValueError, match="rollout_size"):
+        compute_eval_freq(1, 500, 0)
 
 
 def test_linear_schedule_interpolates_endpoints() -> None:
@@ -56,3 +70,23 @@ def test_build_training_env_balances_scenarios_and_trains(tmp_path: Path) -> Non
     )
     model.learn(total_timesteps=32)
     env.close()
+
+
+def test_build_training_env_forwards_gbm_kwargs(tmp_path: Path) -> None:
+    """Verify build_training_env forwards gbm_kwargs (e.g. minute resolution)."""
+    from trader.random_walk import DT_MINUTE, MINUTES_PER_DAY
+
+    duration_days = 16.0
+    env, episode_length = build_training_env(
+        scenarios=("range_bound",),
+        envs_per_scenario=1,
+        log_dir=tmp_path,
+        gamma=0.995,
+        gbm_kwargs={"dt": DT_MINUTE, "duration_days": duration_days},
+    )
+    try:
+        start_step = int(env.get_attr("start_step")[0])
+        assert start_step == 14 * MINUTES_PER_DAY
+        assert episode_length == int(duration_days * MINUTES_PER_DAY) - start_step - 1
+    finally:
+        env.close()

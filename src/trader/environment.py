@@ -12,6 +12,7 @@ import gymnasium as gym
 import numpy as np
 
 from trader.random_walk import (
+    DT_DAILY,
     GBM_SCENARIOS,
     generate_gbm_regimes,
     sample_gbm_scenario,
@@ -116,6 +117,8 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
         reward_fn: RewardFn = reward_realized_trade,
         success_fn: SuccessFn = success_vs_buy_and_hold,
         include_sunk_cost_features: bool = False,
+        dt: float | None = None,
+        decision_interval_steps: int = 1,
     ) -> None:
         """Initialize the trading environment and precompute price signal features.
 
@@ -139,8 +142,10 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
             buy_above_last_sell_penalty: Non-negative shaping penalty subtracted
                 when buying at ``P_t > P_last_sell``.
             gbm_kwargs: Optional keyword arguments forwarded to
-                ``generate_gbm_regimes`` when ``crypto_prices`` is ``None`` and
-                ``gbm_scenarios`` is ``None``.
+                ``sample_gbm_scenario`` (e.g. ``dt``, ``duration_days``,
+                ``total_steps``) when ``gbm_scenarios`` is set, or to
+                ``generate_gbm_regimes`` otherwise when ``crypto_prices`` is
+                ``None``.
             gbm_scenarios: Optional sequence of preset names from
                 ``GBM_SCENARIOS`` sampled uniformly on initialization and on
                 every ``reset()`` when ``crypto_prices`` is ``None``.
@@ -152,6 +157,12 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
                 features (``unrealized_pnl``, ``rel_to_last_sell``,
                 ``holding_steps_norm``) after ``position``. Defaults to ``False``
                 so a fee-only mark-to-market MDP observes only binary ``position``.
+            dt: Optional time step size in days forwarded to
+                ``compute_stationary_price_features``. When ``None``, uses
+                ``gbm_kwargs["dt"]`` if dynamic GBM generation is enabled and
+                ``"dt"`` is present, otherwise defaults to ``DT_DAILY`` (``1.0``).
+            decision_interval_steps: Number of underlying price ticks advanced
+                per agent ``step()`` call (>= 1). Defaults to ``1``.
         """
         super().__init__()
 
@@ -198,6 +209,31 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
         self.current_scenario: str | None = None
         self._configured_max_holding_steps: int | None = max_holding_steps
         self.include_sunk_cost_features: bool = bool(include_sunk_cost_features)
+        if dt is not None:
+            raw_dt: Any = dt
+        elif self._use_dynamic_gbm and "dt" in self.gbm_kwargs:
+            raw_dt = self.gbm_kwargs["dt"]
+        else:
+            raw_dt = DT_DAILY
+        if isinstance(raw_dt, (bool, np.bool_)) or not isinstance(
+            raw_dt, (int, float, np.integer, np.floating)
+        ):
+            raise ValueError(  # noqa: TRY004
+                f"dt must be a real number (not bool), got {type(raw_dt).__name__}."
+            )
+        if isinstance(decision_interval_steps, (bool, np.bool_)) or not isinstance(
+            decision_interval_steps, (int, np.integer)
+        ):
+            raise ValueError(  # noqa: TRY004
+                "decision_interval_steps must be an integer >= 1, "
+                f"got {decision_interval_steps!r}."
+            )
+        if int(decision_interval_steps) < 1:
+            raise ValueError(
+                f"decision_interval_steps must be >= 1, got {decision_interval_steps}."
+            )
+        self.decision_interval_steps: int = int(decision_interval_steps)
+        self.dt: float = float(raw_dt)
         self.reward_fn: RewardFn = reward_fn
         self.success_fn: SuccessFn = success_fn
 
@@ -236,16 +272,14 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
         self, seed: int | np.random.Generator | None = None
     ) -> np.ndarray:
         """Generate a dynamic GBM price trajectory from scenarios or gbm_kwargs."""
+        kwargs = (
+            {**self.gbm_kwargs, "seed": seed} if seed is not None else self.gbm_kwargs
+        )
         if self.gbm_scenarios is not None:
-            scenario_name, gbm_df = sample_gbm_scenario(self.gbm_scenarios, seed=seed)
+            scenario_name, gbm_df = sample_gbm_scenario(self.gbm_scenarios, **kwargs)
             self.current_scenario = scenario_name
         else:
             self.current_scenario = None
-            kwargs = (
-                {**self.gbm_kwargs, "seed": seed}
-                if seed is not None
-                else self.gbm_kwargs
-            )
             gbm_df = generate_gbm_regimes(**kwargs)
         return gbm_df["close_eur"].to_numpy(dtype=np.float64)
 
@@ -256,6 +290,7 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
                 crypto_prices,
                 log_ret_window=self.log_ret_window,
                 zscore_window=self.zscore_window,
+                dt=self.dt,
             )
         )
         prices_arr = np.asarray(crypto_prices, dtype=np.float64)
@@ -266,9 +301,12 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
             )
         self.crypto_prices = prices_arr
         self.start_step = start_step
-        self.episode_length = int(prices_arr.shape[0] - start_step - 1)
+        remaining_ticks = int(prices_arr.shape[0] - start_step - 1)
+        self.episode_length = (
+            remaining_ticks + self.decision_interval_steps - 1
+        ) // self.decision_interval_steps
         self.max_holding_steps = (
-            self.episode_length
+            remaining_ticks
             if self._configured_max_holding_steps is None
             else self._configured_max_holding_steps
         )
@@ -389,8 +427,11 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
 
         trade_reward = self._execute_trade(action)
 
-        self.current_step += 1
-        terminated = bool(self.current_step >= self.crypto_prices.shape[0] - 1)
+        last_step = self.crypto_prices.shape[0] - 1
+        self.current_step = min(
+            self.current_step + self.decision_interval_steps, last_step
+        )
+        terminated = bool(self.current_step >= last_step)
         current_price = float(self.crypto_prices[self.current_step])
 
         reward = float(

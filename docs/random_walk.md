@@ -1,6 +1,6 @@
 # Stochastic Price Generation: Geometric Brownian Motion & Ornstein-Uhlenbeck (AR(1))
 
-This document explains the mathematical model and vectorized NumPy implementation behind [`generate_gbm_regimes()`](../src/trader/random_walk.py#L46) in [`src/trader/random_walk.py`](../src/trader/random_walk.py), which generates synthetic daily price series with controllable upward, horizontal, and downward trend regimes for training and evaluating [`CryptoTraderEnv`](../src/trader/environment.py).
+This document explains the mathematical model and vectorized NumPy implementation behind [`generate_gbm_regimes()`](../src/trader/random_walk.py) in [`src/trader/random_walk.py`](../src/trader/random_walk.py), which generates synthetic price series at configurable step size `dt` (daily by default, down to 1-minute resolution) with controllable upward, horizontal, and downward trend regimes for training and evaluating [`CryptoTraderEnv`](../src/trader/environment.py).
 
 ---
 
@@ -23,17 +23,19 @@ At $t = 0$, both `log_returns[0]` and `ou_shocks[0]` are set to `0.0`, guarantee
 
 ### 2.1 Discrete-Time Formula & Term-by-Term Semantics
 
-In [`src/trader/random_walk.py`](../src/trader/random_walk.py#L84-L90), the macro trend is simulated over 1-day steps ($\Delta t = 1$):
+In [`src/trader/random_walk.py`](../src/trader/random_walk.py), the macro trend is simulated over configurable step size `dt` in days (defaulting to $\Delta t = 1$ for daily steps; `dt = 1 / 1440` for 1-minute resolution). The snippet below shows the general `dt`-scaled form:
 
 ```python
-mu_t = np.repeat(drifts_arr, lengths_arr)
-shocks = rng.standard_normal(total_steps)
-log_returns = (mu_t - 0.5 * volatility**2) + volatility * shocks
+mu_t = np.repeat(drifts_arr, step_lengths)
+n_steps = int(mu_t.size)
+shocks = rng.standard_normal(n_steps)
+vol_step = volatility * math.sqrt(dt)
+log_returns = (mu_t - 0.5 * volatility**2) * dt + vol_step * shocks
 log_returns[0] = 0.0
 log_price_trend = np.cumsum(log_returns)
 ```
 
-Written mathematically:
+For the daily base case ($\Delta t = 1$), this simplifies mathematically to:
 
 $$\underbrace{r_t}_{\text{log\_returns}} = \underbrace{\left(\mu_t - \frac{1}{2}\sigma^2\right)}_{\text{effective log-drift}} + \underbrace{\sigma \cdot Z_t}_{\text{scaled random shock}}, \qquad Z_t \sim \mathcal{N}(0, 1)$$
 
@@ -143,7 +145,7 @@ By Itô isometry, the stochastic integral is zero-mean Gaussian with variance $\
 
 $$X_t = \underbrace{e^{-\kappa \Delta t}}_{\phi} X_{t - \Delta t} + \underbrace{\sigma \sqrt{\frac{1 - e^{-2\kappa \Delta t}}{2\kappa}}}_{\sigma_{\text{ou}}} \, \varepsilon_t, \qquad \varepsilon_t \sim \mathcal{N}(0, 1)$$
 
-| Property | Continuous OU | Discrete AR(1) ($\Delta t = 1$) | In [`random_walk.py`](../src/trader/random_walk.py#L95-L100) |
+| Property | Continuous OU | Discrete AR(1) ($\Delta t = 1$) | In [`random_walk.py`](../src/trader/random_walk.py) |
 | :--- | :---: | :---: | :--- |
 | **Persistence** | $e^{-\kappa \Delta t}$ | $\phi$ | `phi = 1.0 - ou_theta` *(exact match for $\kappa = -\ln(1-\theta)$; Euler-Maruyama approximation for small $\theta$)* |
 | **Step Shock Std** | $\sigma \sqrt{\frac{1 - e^{-2\kappa\Delta t}}{2\kappa}}$ | $\sigma_{\text{ou}}$ | `ou_sigma` |
@@ -153,34 +155,28 @@ $$X_t = \underbrace{e^{-\kappa \Delta t}}_{\phi} X_{t - \Delta t} + \underbrace{
 
 ---
 
-### 3.3 Vectorized NumPy Implementation (No Python Loops)
+### 3.3 Linear-Time Vectorized Implementation ($O(N)$, No Python Loops)
 
-Unrolling $X_t = \phi X_{t-1} + \sigma_{\text{ou}} \varepsilon_t$ from $X_0 = 0$ gives an exponentially weighted moving sum of past shocks:
+Unrolling $X_t = \phi_{\text{step}} X_{t-1} + \sigma_{\text{ou,step}} \varepsilon_t$ from $X_0 = 0$ is algebraically identical to an exponentially weighted moving average with smoothing factor $\alpha = \theta_{\text{step}} = 1 - \phi_{\text{step}}$ applied to scaled shocks $s_t = (\sigma_{\text{ou,step}} / \theta_{\text{step}})\varepsilon_t$ (with $s_0 = 0$):
 
-$$X_t = \sum_{k=1}^{t} \phi^{t - k}\, (\sigma_{\text{ou}} \varepsilon_k) \qquad (t \ge 1,\; X_0 = 0)$$
+$$y_0 = 0, \qquad y_t = (1 - \theta_{\text{step}})\, y_{t-1} + \theta_{\text{step}} \cdot \frac{\sigma_{\text{ou,step}}}{\theta_{\text{step}}}\varepsilon_t = \phi_{\text{step}}\, y_{t-1} + \sigma_{\text{ou,step}}\,\varepsilon_t$$
 
-[`src/trader/random_walk.py`](../src/trader/random_walk.py#L92-L100) computes all timesteps simultaneously via a causal lower-triangular decay matrix $D$, where $D_{t, k} = \phi^{t - k}$ for $t \ge k$ and $0$ for $k > t$:
-
-$$D = \begin{pmatrix}
-1 & 0 & 0 & \cdots & 0 \\
-\phi & 1 & 0 & \cdots & 0 \\
-\phi^2 & \phi & 1 & \cdots & 0 \\
-\vdots & \vdots & \vdots & \ddots & \vdots \\
-\phi^{T-1} & \phi^{T-2} & \phi^{T-3} & \cdots & 1
-\end{pmatrix}$$
+[`src/trader/random_walk.py`](../src/trader/random_walk.py) computes this recurrence in $O(N)$ time and $O(N)$ memory via Cython-backed `pandas.Series.ewm`:
 
 ```python
-ou_shocks = rng.standard_normal(total_steps)
+theta_step, sigma_ou_step = _rescale_ou_params(ou_theta, ou_sigma, dt)
+ou_shocks = rng.standard_normal(n_steps)
 ou_shocks[0] = 0.0
-phi = 1.0 - ou_theta
-idx = np.arange(total_steps)
-exponents = idx[:, np.newaxis] - idx[np.newaxis, :]
-mask = exponents >= 0
-decay = np.where(mask, np.power(phi, np.maximum(exponents, 0)), 0.0)
-ou_cycle = decay @ (ou_sigma * ou_shocks)
+scaled_shocks = (sigma_ou_step / theta_step) * ou_shocks
+ou_cycle = (
+    pd.Series(scaled_shocks)
+    .ewm(alpha=theta_step, adjust=False)
+    .mean()
+    .to_numpy(dtype=np.float64)
+)
 ```
 
-Because `ou_shocks[0] = 0.0`, the $k = 0$ column contributes $\phi^t (\sigma_{\text{ou}} \cdot 0) = 0$, making `decay @ (ou_sigma * ou_shocks)` numerically identical to starting the sum at $k = 1$ while keeping $X_0 = 0$.
+For sub-daily step sizes $\Delta t$ (e.g., $\Delta t = 1/1440$ day for 1-minute resolution over 1 year = $525{,}600$ steps), `_rescale_ou_params()` maps daily parameters continuously via $\kappa = -\ln(1 - \theta_{\text{day}})$, $\theta_{\text{step}} = 1 - e^{-\kappa \Delta t}$, and $\sigma_{\text{ou,step}} = \sigma_\infty \sqrt{1 - e^{-2\kappa \Delta t}}$, preserving both calendar-day half-life and stationary swing standard deviation $\sigma_\infty$.
 
 ---
 
@@ -190,13 +186,16 @@ Because `ou_shocks[0] = 0.0`, the $k = 0$ column contributes $\phi^t (\sigma_{\t
 
 | Parameter | Type | Default | Constraint | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `regime_lengths` | `Sequence[int]` | `(100, 80, 90, 85)` | Non-empty, all $\ge 1$, same length as `regime_drifts` | Daily steps per regime (sum = total series length). |
+| `regime_lengths` | `Sequence[int]` | `(100, 80, 90, 85)` | Non-empty, all $\ge 1$, same length as `regime_drifts` | Duration in days per regime whenever `duration_days` and `total_steps` are `None` (for any `dt`); otherwise relative weights used to allocate steps across regimes. |
 | `regime_drifts` | `Sequence[float]` | `(0.003, 0.0, -0.0025, 0.002)` | All finite | Daily drift $\mu$ per regime. |
 | `volatility` | `float` | `0.015` | Finite, $\ge 0$ | Daily GBM diffusion volatility $\sigma$. |
 | `ou_theta` | `float` | `0.15` | Finite, $\in [0, 1]$ | OU mean-reversion speed $\theta$ (`0` disables OU). |
 | `ou_sigma` | `float` | `0.02` | Finite, $\ge 0$ | OU daily shock standard deviation $\sigma_{\text{ou}}$. |
 | `initial_price` | `float` | `100.0` | Finite, $> 0$ | Starting asset price $P_0$. |
 | `seed` | `int \| np.random.Generator \| None` | `None` | Optional | Seed or NumPy `Generator` for reproducibility. |
+| `dt` | `float` | `1.0` | Finite, $> 0$ | Step size in days (`1.0` daily, `1/1440` 1-minute). |
+| `duration_days` | `float \| None` | `None` | Finite, $> 0$ (mutually exclusive with `total_steps`) | Optional episode length in calendar days (`round(duration_days / dt)` steps). |
+| `total_steps` | `int \| None` | `None` | $\ge 1$ (mutually exclusive with `duration_days`) | Optional exact number of generated steps allocated proportionally across regimes. |
 
 ### 4.2 Integration with `CryptoTraderEnv`
 

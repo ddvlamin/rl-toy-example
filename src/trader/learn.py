@@ -6,6 +6,7 @@ import logging
 import os
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from sb3_contrib import MaskablePPO
@@ -16,7 +17,6 @@ from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
 
 from trader.callbacks import (
     EntropyScheduleCallback,
-    EpisodeLogger,
     EpisodeSummaryCallback,
     ScenarioValidationCallback,
 )
@@ -24,7 +24,7 @@ from trader.environment import (
     CryptoTraderEnv,
     success_vs_buy_and_hold,
 )
-from trader.random_walk import GBM_SCENARIOS
+from trader.random_walk import DT_MINUTE, GBM_SCENARIOS
 from trader.rewards import reward_step_excess_log_return
 
 logger = logging.getLogger(__name__)
@@ -52,11 +52,45 @@ def linear_schedule(
     return schedule
 
 
+def compute_eval_freq(
+    eval_every_n_episodes: int,
+    episode_length: int,
+    rollout_size: int,
+) -> int:
+    """Convert an episode-based validation interval to rollout-aligned timesteps.
+
+    Args:
+        eval_every_n_episodes: Target number of episodes between validations (>= 1).
+        episode_length: Number of environment steps per episode (>= 1).
+        rollout_size: Timesteps per PPO rollout (``n_envs * n_steps``, >= 1).
+
+    Returns:
+        Validation interval in timesteps, snapped to a positive multiple of
+        ``rollout_size``.
+
+    Raises:
+        ValueError: If any argument is < 1.
+    """
+    if eval_every_n_episodes < 1:
+        raise ValueError(
+            f"eval_every_n_episodes must be >= 1, got {eval_every_n_episodes}."
+        )
+    if episode_length < 1:
+        raise ValueError(f"episode_length must be >= 1, got {episode_length}.")
+    if rollout_size < 1:
+        raise ValueError(f"rollout_size must be >= 1, got {rollout_size}.")
+    raw_eval_freq = eval_every_n_episodes * episode_length
+    return max(rollout_size, round(raw_eval_freq / rollout_size) * rollout_size)
+
+
 def build_training_env(
     scenarios: tuple[str, ...],
     envs_per_scenario: int,
     log_dir: Path,
     gamma: float,
+    *,
+    gbm_kwargs: dict[str, Any] | None = None,
+    decision_interval_steps: int = 1,
 ) -> tuple[VecNormalize, int]:
     """Create balanced multi-scenario parallel environments with reward normalization.
 
@@ -65,16 +99,21 @@ def build_training_env(
         envs_per_scenario: Number of parallel workers dedicated to each scenario.
         log_dir: Directory for per-worker ``Monitor`` CSV logs.
         gamma: Discount factor used by ``VecNormalize`` return variance tracking.
+        gbm_kwargs: Optional keyword arguments forwarded to ``CryptoTraderEnv``
+            for scenario generation (e.g. ``dt``, ``duration_days``).
 
     Returns:
         Tuple ``(vec_env, episode_length)``.
     """
+
     # Available reward_fn (trader.rewards): reward_realized_trade,
     # reward_step_excess_return, reward_step_excess_log_return,
     # reward_hybrid_terminal_excess, reward_baseline_delta, reward_vs_baseline_ratio
     # Available success_fn: success_vs_buy_and_hold, success_vs_gross_buy_and_hold,
     # success_vs_initial_balance
-    def make_env(scenario_name: str, worker_idx: int) -> Callable[[], Monitor[np.ndarray, int]]:
+    def make_env(
+        scenario_name: str, worker_idx: int
+    ) -> Callable[[], Monitor[np.ndarray, int]]:
         def _init() -> Monitor[np.ndarray, int]:
             base_env = CryptoTraderEnv(
                 initial_balance=1000.0,
@@ -85,7 +124,9 @@ def build_training_env(
                 below_target_penalty=0.0,
                 buy_above_last_sell_penalty=0.0,
                 holding_penalty=0.0,
+                gbm_kwargs=gbm_kwargs,
                 gbm_scenarios=(scenario_name,),
+                decision_interval_steps=decision_interval_steps,
                 reward_fn=reward_step_excess_log_return,
                 success_fn=success_vs_buy_and_hold,
             )
@@ -119,11 +160,16 @@ def main() -> None:
 
     scenarios = tuple(GBM_SCENARIOS.keys())
     envs_per_scenario = 2
-    gamma = 0.995
+    decision_interval_steps = 240  # 4-hour agent cadence on 1-minute simulated paths
+    gamma = 0.994  # ~20-day half-life at 4-hour cadence (ADR-0001)
+    gae_lambda = 0.95  # ~2.3-day GAE trace at 4-hour cadence
+    gbm_kwargs: dict[str, Any] = {"dt": DT_MINUTE, "duration_days": 365}
     logger.info(
-        "Initializing %d balanced GBM environments (%d per scenario) across %s.",
+        "Initializing %d balanced GBM environments (%d per scenario, "
+        "decision_interval_steps=%d) across %s.",
         len(scenarios) * envs_per_scenario,
         envs_per_scenario,
+        decision_interval_steps,
         list(scenarios),
     )
     env, episode_length = build_training_env(
@@ -131,11 +177,22 @@ def main() -> None:
         envs_per_scenario=envs_per_scenario,
         log_dir=log_dir,
         gamma=gamma,
+        gbm_kwargs=gbm_kwargs,
+        decision_interval_steps=decision_interval_steps,
     )
 
     policy_kwargs = {"net_arch": {"pi": [256, 128], "vf": [256, 128]}}
-    num_episodes_to_train = 16000
+    n_steps = 2048
+    rollout_size = len(scenarios) * envs_per_scenario * n_steps
+    num_episodes_to_train = 8000
+    eval_every_n_episodes = 100
+    eval_n_episodes = 30
     total_timesteps_estimate = num_episodes_to_train * episode_length
+    eval_freq = compute_eval_freq(
+        eval_every_n_episodes=eval_every_n_episodes,
+        episode_length=episode_length,
+        rollout_size=rollout_size,
+    )
 
     model = MaskablePPO(
         "MlpPolicy",
@@ -143,33 +200,34 @@ def main() -> None:
         policy_kwargs=policy_kwargs,
         verbose=1,
         learning_rate=linear_schedule(3e-4, 5e-6),
-        n_steps=2048,
+        n_steps=n_steps,
         batch_size=256,
         n_epochs=10,
         gamma=gamma,
-        gae_lambda=0.95,
-        ent_coef=0.025,
+        gae_lambda=gae_lambda,
+        ent_coef=0.015,
     )
     model.set_logger(sb3_logger)
 
     episode_log_callback = EpisodeSummaryCallback(verbose=1)
-    episode_logger = EpisodeLogger(logfile=log_dir / "episode_steps_log.tsv")
     entropy_callback = EntropyScheduleCallback(
-        initial_ent_coef=0.025,
+        initial_ent_coef=0.015,
         final_ent_coef=0.0005,
         total_timesteps=total_timesteps_estimate,
     )
     validation_callback = ScenarioValidationCallback(
         scenarios=scenarios,
-        eval_freq=196_608,
-        n_episodes=100,
+        eval_freq=eval_freq,
+        n_episodes=eval_n_episodes,
         eval_seed=1001,
         best_model_path=MODEL_SAVE_PATH,
         best_vec_normalize_path=VEC_NORMALIZE_PATH,
+        gbm_kwargs=gbm_kwargs,
+        decision_interval_steps=decision_interval_steps,
         verbose=1,
     )
     callback_list = CallbackList(
-        [episode_logger, episode_log_callback, entropy_callback, validation_callback]
+        [episode_log_callback, entropy_callback, validation_callback]
     )
 
     logger.info(
