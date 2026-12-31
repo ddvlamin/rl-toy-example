@@ -1,0 +1,47 @@
+# Default MaskablePPO training configuration (1-minute paths, 4-hour decision cadence)
+envs_per_scenario: 2
+num_episodes_to_train: 8000
+log_dir: logs
+model_save_path: maskable_ppo_crypto_trader
+vec_normalize_path: vec_normalize.pkl
+
+env:
+  initial_balance: 1000.0
+  transaction_fee_percent: 0.005
+  log_ret_window: 10
+  zscore_window: 60
+  include_sunk_cost_features: false
+  decision_interval_steps: 240
+  scenarios:
+    - range_bound
+    - high_beta_pullbacks
+    - boom_and_bust
+    - steady_grind
+  dt: 0.0006944444444444445  # 1 / 1440 days (1-minute ticks)
+  gbm_kwargs:
+    dt: 0.0006944444444444445
+    duration_days: 365
+  reward_fn: reward_step_excess_log_return
+  success_fn: success_vs_buy_and_hold
+
+ppo:
+  policy: MlpPolicy
+  policy_kwargs:
+    net_arch:
+      pi: [256, 128]
+      vf: [256, 128]
+  gamma: 0.994
+  gae_lambda: 0.95
+  initial_lr: 0.0003
+  final_lr: 0.000005
+  initial_ent_coef: 0.015
+  final_ent_coef: 0.0005
+  batch_size: 256
+  n_epochs: 10
+  n_steps: 2048
+
+eval:
+  eval_every_n_episodes: 100
+  eval_n_episodes: 30
+  eval_seed: 1001
+  eval_batch_size: null

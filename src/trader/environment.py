@@ -6,10 +6,13 @@ import logging
 import math
 from collections.abc import Callable, Sequence
 from enum import IntEnum
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import gymnasium as gym
 import numpy as np
+
+if TYPE_CHECKING:
+    from trader.config import EnvConfig
 
 from trader.random_walk import (
     DT_DAILY,
@@ -98,6 +101,50 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
     """
 
     metadata: ClassVar[dict[str, Any]] = {"render_modes": ["human"]}
+
+    @classmethod
+    def from_config(
+        cls,
+        config: EnvConfig,
+        *,
+        crypto_prices: Sequence[float] | np.ndarray | None = None,
+        gbm_scenarios: Sequence[str] | None = None,
+    ) -> CryptoTraderEnv:
+        """Construct a ``CryptoTraderEnv`` from a schema-validated ``EnvConfig``.
+
+        Args:
+            config: Validated environment configuration.
+            crypto_prices: Optional fixed 1D price series for deterministic rollouts.
+                When ``None``, dynamic GBM sampling is used with ``gbm_scenarios``
+                (falling back to ``config.scenarios``).
+            gbm_scenarios: Optional scenario override for dynamic GBM sampling.
+
+        Returns:
+            Configured ``CryptoTraderEnv`` instance.
+        """
+        scenarios = (
+            tuple(gbm_scenarios)
+            if gbm_scenarios is not None
+            else (config.scenarios if crypto_prices is None else None)
+        )
+        return cls(
+            initial_balance=config.initial_balance,
+            crypto_prices=crypto_prices,
+            transaction_fee_percent=config.transaction_fee_percent,
+            log_ret_window=config.log_ret_window,
+            zscore_window=config.zscore_window,
+            target_profit=0.0,
+            below_target_penalty=0.0,
+            buy_above_last_sell_penalty=0.0,
+            holding_penalty=0.0,
+            gbm_kwargs=config.resolved_gbm_kwargs if crypto_prices is None else None,
+            gbm_scenarios=scenarios,
+            reward_fn=config.resolve_reward_fn(),
+            success_fn=config.resolve_success_fn(),
+            include_sunk_cost_features=config.include_sunk_cost_features,
+            dt=config.resolved_dt,
+            decision_interval_steps=config.decision_interval_steps,
+        )
 
     def __init__(
         self,

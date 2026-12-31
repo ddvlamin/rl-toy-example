@@ -9,6 +9,7 @@ import pytest
 from matplotlib.figure import Figure
 from sb3_contrib import MaskablePPO
 
+from trader.config import EnvConfig
 from trader.learn import build_training_env
 from trader.mlflow_tracking import build_env_config
 from trader.random_walk import GBM_SCENARIOS
@@ -77,7 +78,7 @@ def test_plot_scenario_simulations(tmp_path: Path) -> None:
     """Verify multi-scenario deterministic simulation chart renders headlessly."""
     scenarios = ("range_bound", "steady_grind")
     vec_env, _ = build_training_env(
-        scenarios=scenarios,
+        env_config=EnvConfig(scenarios=scenarios),
         envs_per_scenario=1,
         log_dir=tmp_path / "logs",
         gamma=0.995,

@@ -25,6 +25,10 @@ from sb3_contrib import MaskablePPO
 from stable_baselines3.common.logger import KVWriter
 from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
 
+from trader.config import (
+    REWARD_FN_REGISTRY,  # noqa: F401
+    EnvConfig,
+)
 from trader.environment import (
     CryptoTraderEnv,
     SuccessFn,
@@ -32,15 +36,7 @@ from trader.environment import (
     success_vs_gross_buy_and_hold,
     success_vs_initial_balance,
 )
-from trader.rewards import (
-    RewardFn,
-    reward_baseline_delta,
-    reward_hybrid_terminal_excess,
-    reward_realized_trade,
-    reward_step_excess_log_return,
-    reward_step_excess_return,
-    reward_vs_baseline_ratio,
-)
+from trader.rewards import reward_step_excess_log_return
 
 logger = logging.getLogger(__name__)
 
@@ -57,15 +53,6 @@ TRAJECTORY_COLUMNS: tuple[str, ...] = (
     "portfolio_value",
     "baseline_value",
 )
-
-REWARD_FN_REGISTRY: dict[str, RewardFn] = {
-    "reward_realized_trade": reward_realized_trade,
-    "reward_step_excess_return": reward_step_excess_return,
-    "reward_step_excess_log_return": reward_step_excess_log_return,
-    "reward_hybrid_terminal_excess": reward_hybrid_terminal_excess,
-    "reward_baseline_delta": reward_baseline_delta,
-    "reward_vs_baseline_ratio": reward_vs_baseline_ratio,
-}
 
 SUCCESS_FN_REGISTRY: dict[str, SuccessFn] = {
     "success_vs_buy_and_hold": success_vs_buy_and_hold,
@@ -175,94 +162,47 @@ def build_env_config(
     gbm_kwargs: dict[str, Any] | None = None,
     git_commit: str | None = None,
     package_versions: dict[str, str] | None = None,
-) -> dict[str, Any]:
-    """Build a JSON-serializable environment & feature configuration dictionary.
-
-    Args:
-        dt: Time step size in days (or ``None`` for daily default).
-        decision_interval_steps: Underlying ticks advanced per agent decision.
-        log_ret_window: Lookback horizon ``k`` for rolling log returns.
-        zscore_window: Trailing estimation window ``W`` for feature scaling.
-        include_sunk_cost_features: Whether sunk-cost features are included.
-        transaction_fee_percent: Proportional per-side trading fee.
-        initial_balance: Starting fiat balance.
-        feature_names: Ordered observation feature names.
-        obs_dim: Observation vector dimensionality.
-        reward_fn: Reward function callable or registry name.
-        success_fn: Success criterion callable or registry name.
-        scenarios: Scenario keys used during training.
-        gbm_kwargs: Optional GBM generator keyword arguments.
-        git_commit: Optional Git commit SHA (defaults to current HEAD).
-        package_versions: Optional package version mapping.
-
-    Returns:
-        Dictionary suitable for serialization as ``env_config.json``.
-    """
-    return {
-        "dt": float(dt) if dt is not None else None,
-        "decision_interval_steps": int(decision_interval_steps),
-        "log_ret_window": int(log_ret_window),
-        "zscore_window": int(zscore_window),
-        "include_sunk_cost_features": bool(include_sunk_cost_features),
-        "transaction_fee_percent": float(transaction_fee_percent),
-        "initial_balance": float(initial_balance),
-        "feature_names": list(feature_names),
-        "obs_dim": int(obs_dim),
-        "reward_fn": _callable_name(reward_fn),
-        "success_fn": _callable_name(success_fn),
-        "scenarios": list(scenarios),
-        "gbm_kwargs": dict(gbm_kwargs) if gbm_kwargs is not None else None,
-        "git_commit": git_commit if git_commit is not None else get_git_commit(),
-        "package_versions": (
+) -> EnvConfig:
+    """Build a schema-validated ``EnvConfig`` with runtime and provenance metadata."""
+    return EnvConfig(
+        dt=float(dt) if dt is not None else None,
+        decision_interval_steps=int(decision_interval_steps),
+        log_ret_window=int(log_ret_window),
+        zscore_window=int(zscore_window),
+        include_sunk_cost_features=bool(include_sunk_cost_features),
+        transaction_fee_percent=float(transaction_fee_percent),
+        initial_balance=float(initial_balance),
+        feature_names=tuple(feature_names),
+        obs_dim=int(obs_dim),
+        reward_fn=_callable_name(reward_fn),
+        success_fn=_callable_name(success_fn),
+        scenarios=tuple(scenarios),
+        gbm_kwargs=dict(gbm_kwargs) if gbm_kwargs is not None else None,
+        git_commit=git_commit if git_commit is not None else get_git_commit(),
+        package_versions=(
             dict(package_versions)
             if package_versions is not None
             else get_package_versions()
         ),
-    }
+    )
 
 
 def build_inference_env(
     crypto_prices: Sequence[float] | np.ndarray | pd.Series,
-    env_config: dict[str, Any],
+    env_config: EnvConfig | dict[str, Any],
 ) -> CryptoTraderEnv:
-    """Construct a ``CryptoTraderEnv`` matching a saved ``env_config`` spec.
+    """Construct a ``CryptoTraderEnv`` matching a saved ``EnvConfig`` spec.
 
     Args:
         crypto_prices: 1D sequence of strictly positive asset prices.
-        env_config: Environment specification dictionary from ``env_config.json``.
+        env_config: Validated ``EnvConfig`` or raw dictionary from ``env_config.json``.
 
     Returns:
         Configured ``CryptoTraderEnv`` ready for deterministic rollout.
     """
     prices = np.asarray(crypto_prices, dtype=np.float64)
-    gbm_kwargs = env_config.get("gbm_kwargs") or {}
-    dt_val = env_config.get("dt")
-    if dt_val is None and isinstance(gbm_kwargs, dict):
-        dt_val = gbm_kwargs.get("dt")
-
-    reward_key = str(env_config.get("reward_fn", "reward_step_excess_log_return"))
-    success_key = str(env_config.get("success_fn", "success_vs_buy_and_hold"))
-    reward_fn = REWARD_FN_REGISTRY.get(reward_key, reward_step_excess_log_return)
-    success_fn = SUCCESS_FN_REGISTRY.get(success_key, success_vs_buy_and_hold)
-
-    return CryptoTraderEnv(
-        initial_balance=float(env_config.get("initial_balance", 1000.0)),
-        crypto_prices=prices,
-        transaction_fee_percent=float(env_config.get("transaction_fee_percent", 0.005)),
-        log_ret_window=int(env_config.get("log_ret_window", 10)),
-        zscore_window=int(env_config.get("zscore_window", 60)),
-        target_profit=0.0,
-        below_target_penalty=0.0,
-        buy_above_last_sell_penalty=0.0,
-        holding_penalty=0.0,
-        reward_fn=reward_fn,
-        success_fn=success_fn,
-        include_sunk_cost_features=bool(
-            env_config.get("include_sunk_cost_features", False)
-        ),
-        dt=float(dt_val) if dt_val is not None else None,
-        decision_interval_steps=int(env_config.get("decision_interval_steps", 1)),
-    )
+    cfg = EnvConfig.ensure(env_config)
+    return CryptoTraderEnv.from_config(cfg, crypto_prices=prices)
 
 
 def _extract_price_array(
@@ -331,22 +271,24 @@ class CryptoTraderPyFuncModel(mlflow.pyfunc.PythonModel):
         """Initialize empty model slots populated by ``load_context``."""
         self.model: MaskablePPO | None = None
         self.vec_normalize: VecNormalize | None = None
-        self.env_config: dict[str, Any] = {}
+        self.env_config: EnvConfig | None = None
         self.artifact_paths: dict[str, Path] = {}
 
     def load_context(self, context: mlflow.pyfunc.PythonModelContext) -> None:
         """Load policy checkpoint, frozen VecNormalize stats, and env config."""
         self.artifact_paths = {k: Path(v) for k, v in context.artifacts.items()}
         config_path = Path(context.artifacts["env_config"])
-        self.env_config = json.loads(config_path.read_text(encoding="utf-8"))
+        self.env_config = EnvConfig.model_validate(
+            json.loads(config_path.read_text(encoding="utf-8"))
+        )
         self.model = MaskablePPO.load(context.artifacts["model_zip"])
 
         vec_path = context.artifacts.get("vec_normalize")
         if vec_path is not None and Path(vec_path).exists():
-            obs_dim = int(
-                self.env_config.get(
-                    "obs_dim", int(self.model.observation_space.shape[0])
-                )
+            obs_dim = (
+                self.env_config.obs_dim
+                if self.env_config.obs_dim is not None
+                else int(self.model.observation_space.shape[0])
             )
             stub_vec = DummyVecEnv([lambda: _SpaceStubEnv(obs_dim)])
             try:
@@ -381,7 +323,7 @@ class CryptoTraderPyFuncModel(mlflow.pyfunc.PythonModel):
             ``balance``, ``crypto_holdings``, ``portfolio_value``, ``baseline_value``.
         """
         del context, params
-        if self.model is None:
+        if self.model is None or self.env_config is None:
             raise RuntimeError("Model is not loaded; ensure load_context ran.")
 
         prices = _extract_price_array(model_input)
@@ -451,7 +393,7 @@ class MLflowOutputFormat(KVWriter):
 
 def log_model_bundle(
     model_zip_path: str | Path,
-    env_config: dict[str, Any],
+    env_config: EnvConfig | dict[str, Any],
     vec_normalize_path: str | Path | None = None,
     *,
     artifact_path: str = MODEL_ARTIFACT_NAME,
@@ -461,7 +403,7 @@ def log_model_bundle(
 
     Args:
         model_zip_path: Path to the saved ``MaskablePPO`` ``.zip`` checkpoint.
-        env_config: Environment and feature configuration dictionary.
+        env_config: Validated ``EnvConfig`` (or compatible dictionary).
         vec_normalize_path: Optional path to the matching ``VecNormalize`` pickle.
         artifact_path: MLflow logged model name/path (default ``"model"``).
         registered_model_name: Optional MLflow Model Registry name.
@@ -475,10 +417,12 @@ def log_model_bundle(
     if not model_path.exists():
         raise FileNotFoundError(f"Model checkpoint not found: {model_path}")
 
+    validated_cfg = EnvConfig.ensure(env_config)
     with tempfile.TemporaryDirectory() as tmp_dir:
         config_file = Path(tmp_dir) / "env_config.json"
         config_file.write_text(
-            json.dumps(env_config, indent=2, sort_keys=True), encoding="utf-8"
+            json.dumps(validated_cfg.to_json_dict(), indent=2, sort_keys=True),
+            encoding="utf-8",
         )
         artifacts: dict[str, str] = {
             "model_zip": str(model_path.resolve()),
@@ -501,6 +445,7 @@ def log_model_bundle(
                 "gymnasium",
                 "numpy",
                 "pandas",
+                "pydantic",
             ],
         )
 
@@ -510,7 +455,7 @@ def load_model_bundle(
     tracking_uri: str | None = None,
     *,
     artifact_path: str = MODEL_ARTIFACT_NAME,
-) -> tuple[MaskablePPO, VecNormalize | None, dict[str, Any]]:
+) -> tuple[MaskablePPO, VecNormalize | None, EnvConfig]:
     """Load and unwrap ``(model, vec_normalize, env_config)`` from an MLflow run.
 
     Args:
@@ -532,9 +477,9 @@ def load_model_bundle(
         raise TypeError(
             f"Expected CryptoTraderPyFuncModel, got {type(python_model).__name__}."
         )
-    if python_model.model is None:
+    if python_model.model is None or python_model.env_config is None:
         raise RuntimeError("Loaded CryptoTraderPyFuncModel has no underlying policy.")
-    return python_model.model, python_model.vec_normalize, dict(python_model.env_config)
+    return python_model.model, python_model.vec_normalize, python_model.env_config
 
 
 def download_model_bundle_artifacts(
@@ -543,7 +488,7 @@ def download_model_bundle_artifacts(
     tracking_uri: str | None = None,
     *,
     artifact_path: str = MODEL_ARTIFACT_NAME,
-) -> tuple[Path, Path | None, dict[str, Any]]:
+) -> tuple[Path, Path | None, EnvConfig]:
     """Copy a logged MLflow model bundle's raw artifacts into ``dst_dir``.
 
     Args:
@@ -600,7 +545,11 @@ def download_model_bundle_artifacts(
             vec_dst = out_dir / "vec_normalize.pkl"
             shutil.copy2(vec_src, vec_dst)
 
-        return model_dst, vec_dst, dict(python_model.env_config)
+        if python_model.env_config is None:
+            raise RuntimeError(
+                f"Loaded model bundle for run {run_id} has no env_config."
+            )
+        return model_dst, vec_dst, python_model.env_config
     finally:
         if python_model.vec_normalize is not None:
             python_model.vec_normalize.close()

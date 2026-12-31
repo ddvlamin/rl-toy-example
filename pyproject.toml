@@ -17,6 +17,8 @@ dependencies = [
     "sb3-contrib>=2.9.2",
     "mlflow>=3.19.0",
     "matplotlib>=3.11.2",
+    "pydantic>=2,<3",
+    "pyyaml>=6,<7",
 ]
 
 [dependency-groups]
