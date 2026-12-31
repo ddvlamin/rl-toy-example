@@ -12,6 +12,7 @@ from matplotlib.figure import Figure
 from sb3_contrib import MaskablePPO
 from stable_baselines3.common.vec_env import VecNormalize
 
+from trader.config import EnvConfig
 from trader.environment import Actions
 from trader.mlflow_tracking import build_inference_env
 from trader.random_walk import GBM_SCENARIOS, generate_gbm_regimes
@@ -200,7 +201,7 @@ def plot_validation_progress(progress_df: pd.DataFrame) -> Figure:
 def plot_scenario_simulations(
     model: MaskablePPO,
     vec_norm: VecNormalize | None,
-    env_config: dict[str, Any],
+    env_config: EnvConfig | dict[str, Any],
     seed: int = 1001,
 ) -> Figure:
     """Plot deterministic episode simulations across configured GBM scenarios.
@@ -208,18 +209,16 @@ def plot_scenario_simulations(
     Args:
         model: Trained ``MaskablePPO`` policy.
         vec_norm: Optional frozen ``VecNormalize`` wrapper for observation scaling.
-        env_config: Environment and feature configuration dictionary.
+        env_config: Validated ``EnvConfig`` (or compatible dictionary).
         seed: Random seed for reproducible per-scenario GBM trajectory generation.
 
     Returns:
         Headless-safe Matplotlib ``Figure`` with one panel per scenario.
     """
-    scenario_names = list(env_config.get("scenarios") or GBM_SCENARIOS.keys())
-    if not scenario_names:
-        raise ValueError("env_config must specify at least one scenario.")
-
-    extra_gbm_kwargs = dict(env_config.get("gbm_kwargs") or {})
-    dt_val = env_config.get("dt", extra_gbm_kwargs.get("dt"))
+    cfg = EnvConfig.ensure(env_config)
+    scenario_names = list(cfg.scenarios)
+    extra_gbm_kwargs = cfg.resolved_gbm_kwargs or {}
+    dt_val = cfg.resolved_dt
     use_minute = dt_val is not None and float(dt_val) < 1.0
     x_label = "Step (Minute)" if use_minute else "Step (Day)"
 
@@ -235,7 +234,7 @@ def plot_scenario_simulations(
         prices = generate_gbm_regimes(**scenario_params, seed=rng)[
             "close_eur"
         ].to_numpy(dtype=np.float64)
-        env = build_inference_env(prices, env_config)
+        env = build_inference_env(prices, cfg)
         obs, info = env.reset()
         terminated = False
         truncated = False

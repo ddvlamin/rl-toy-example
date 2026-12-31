@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, TextIO
+from typing import TextIO
 
 import numpy as np
 import pandas as pd
@@ -16,6 +15,7 @@ from stable_baselines3 import DQN
 from stable_baselines3.common.callbacks import BaseCallback
 from stable_baselines3.common.vec_env import VecNormalize
 
+from trader.config import EnvConfig, EvalConfig
 from trader.evaluation import evaluate_scenarios_batch, summarize_evaluation_results
 
 logger = logging.getLogger(__name__)
@@ -242,46 +242,32 @@ class ScenarioValidationCallback(BaseCallback):
 
     def __init__(
         self,
-        scenarios: Sequence[str],
+        env_config: EnvConfig,
         eval_freq: int,
-        n_episodes: int = 50,
-        eval_seed: int = 1001,
+        eval_config: EvalConfig | None = None,
+        *,
         best_model_path: str | Path = Path("maskable_ppo_crypto_trader"),
         best_vec_normalize_path: str | Path = Path("vec_normalize.pkl"),
-        initial_balance: float = 1000.0,
-        transaction_fee_percent: float = 0.005,
-        gbm_kwargs: dict[str, Any] | None = None,
-        decision_interval_steps: int = 1,
         verbose: int = 1,
     ) -> None:
         """Initialize the periodic multi-scenario validation callback.
 
         Args:
-            scenarios: Scenario keys from ``GBM_SCENARIOS`` to evaluate.
+            env_config: Schema-validated environment configuration.
             eval_freq: Evaluation interval in environment timesteps.
-            n_episodes: Fixed-seed episodes per scenario per evaluation pass.
-            eval_seed: Deterministic seed separate from final test evaluation.
+            eval_config: Optional evaluation settings (defaults to ``EvalConfig()``).
             best_model_path: Output stem for saving the best ``MaskablePPO`` model.
             best_vec_normalize_path: Output path for matching ``VecNormalize`` stats.
-            initial_balance: Episode starting balance.
-            transaction_fee_percent: Proportional per-side trading fee.
-            gbm_kwargs: Optional overrides forwarded to ``evaluate_scenarios_batch``
-                so validation matches training resolution and duration.
             verbose: Verbosity level.
         """
         super().__init__(verbose)
-        self.scenarios: tuple[str, ...] = tuple(scenarios)
+        self.env_config: EnvConfig = env_config
+        self.eval_config: EvalConfig = (
+            eval_config if eval_config is not None else EvalConfig()
+        )
         self.eval_freq: int = max(int(eval_freq), 1)
-        self.n_episodes: int = int(n_episodes)
-        self.eval_seed: int = int(eval_seed)
         self.best_model_path: Path = Path(best_model_path)
         self.best_vec_normalize_path: Path = Path(best_vec_normalize_path)
-        self.initial_balance: float = float(initial_balance)
-        self.transaction_fee_percent: float = float(transaction_fee_percent)
-        self.gbm_kwargs: dict[str, Any] | None = (
-            dict(gbm_kwargs) if gbm_kwargs is not None else None
-        )
-        self.decision_interval_steps: int = int(decision_interval_steps)
         self._last_eval_step: int = 0
         self.eval_count: int = 0
         self.best_score: float = -math.inf
@@ -304,17 +290,12 @@ class ScenarioValidationCallback(BaseCallback):
         )
         results_df = evaluate_scenarios_batch(
             policy=self.model,
-            scenarios=self.scenarios,
-            n_episodes=self.n_episodes,
-            seed=self.eval_seed,
-            initial_balance=self.initial_balance,
-            transaction_fee_percent=self.transaction_fee_percent,
-            gbm_kwargs=self.gbm_kwargs,
-            decision_interval_steps=self.decision_interval_steps,
+            env_config=self.env_config,
+            eval_config=self.eval_config,
             vec_normalize=vec_norm,
         )
         summary_df = summarize_evaluation_results(
-            results_df, initial_balance=self.initial_balance
+            results_df, initial_balance=self.env_config.initial_balance
         )
         self.last_summary = summary_df
 

@@ -9,6 +9,7 @@ from sb3_contrib import MaskablePPO
 from stable_baselines3.common.callbacks import CallbackList
 
 from trader.callbacks import EntropyScheduleCallback, ScenarioValidationCallback
+from trader.config import EnvConfig, EvalConfig
 from trader.learn import build_training_env
 from trader.random_walk import GBM_SCENARIOS
 
@@ -16,8 +17,9 @@ from trader.random_walk import GBM_SCENARIOS
 def test_scenario_validation_and_entropy_schedule_callbacks(tmp_path: Path) -> None:
     """Verify periodic per-scenario checkpointing and linear entropy annealing."""
     scenarios = tuple(GBM_SCENARIOS.keys())
+    env_config = EnvConfig(scenarios=scenarios)
     vec_env, _ = build_training_env(
-        scenarios=scenarios,
+        env_config=env_config,
         envs_per_scenario=1,
         log_dir=tmp_path,
         gamma=0.995,
@@ -37,10 +39,9 @@ def test_scenario_validation_and_entropy_schedule_callbacks(tmp_path: Path) -> N
     best_model_path = tmp_path / "best_model"
     best_vec_path = tmp_path / "best_vec_normalize.pkl"
     val_cb = ScenarioValidationCallback(
-        scenarios=scenarios,
+        env_config=env_config,
         eval_freq=16,
-        n_episodes=2,
-        eval_seed=1001,
+        eval_config=EvalConfig(eval_n_episodes=2, eval_seed=1001),
         best_model_path=best_model_path,
         best_vec_normalize_path=best_vec_path,
         verbose=0,
@@ -67,13 +68,16 @@ def test_scenario_validation_callback_with_minute_gbm_kwargs(tmp_path: Path) -> 
 
     scenarios = ("range_bound",)
     gbm_kwargs = {"dt": DT_MINUTE, "duration_days": 14.05}
-    vec_env, _ = build_training_env(
+    env_config = EnvConfig(
         scenarios=scenarios,
+        gbm_kwargs=gbm_kwargs,
+        decision_interval_steps=15,
+    )
+    vec_env, _ = build_training_env(
+        env_config=env_config,
         envs_per_scenario=1,
         log_dir=tmp_path,
         gamma=0.995,
-        gbm_kwargs=gbm_kwargs,
-        decision_interval_steps=15,
     )
     model = MaskablePPO(
         "MlpPolicy",
@@ -89,14 +93,11 @@ def test_scenario_validation_callback_with_minute_gbm_kwargs(tmp_path: Path) -> 
     best_model_path = tmp_path / "best_minute_model"
     best_vec_path = tmp_path / "best_minute_vec_normalize.pkl"
     val_cb = ScenarioValidationCallback(
-        scenarios=scenarios,
+        env_config=env_config,
         eval_freq=8,
-        n_episodes=2,
-        eval_seed=1001,
+        eval_config=EvalConfig(eval_n_episodes=2, eval_seed=1001),
         best_model_path=best_model_path,
         best_vec_normalize_path=best_vec_path,
-        gbm_kwargs=gbm_kwargs,
-        decision_interval_steps=15,
         verbose=0,
     )
     model.learn(total_timesteps=8, callback=val_cb)
@@ -114,7 +115,7 @@ def test_entropy_schedule_callback_respects_start_timesteps_on_resume(
 ) -> None:
     """Verify EntropyScheduleCallback anneals over [start_timesteps, start+total] on resume."""
     vec_env, _ = build_training_env(
-        scenarios=("range_bound",),
+        env_config=EnvConfig(scenarios=("range_bound",)),
         envs_per_scenario=1,
         log_dir=tmp_path,
         gamma=0.995,

@@ -12,6 +12,7 @@ import pytest
 from sb3_contrib import MaskablePPO
 from stable_baselines3.common.vec_env import VecNormalize
 
+from trader.config import EnvConfig, TrainingConfig
 from trader.environment import Actions, success_vs_buy_and_hold
 from trader.learn import build_training_env
 from trader.mlflow_tracking import (
@@ -104,7 +105,7 @@ def test_pyfunc_bundle_roundtrip_and_unseen_inference(tmp_path: Path) -> None:
 
     scenarios = ("range_bound",)
     vec_env, _ = build_training_env(
-        scenarios=scenarios,
+        env_config=EnvConfig(scenarios=scenarios),
         envs_per_scenario=1,
         log_dir=tmp_path / "logs",
         gamma=0.995,
@@ -180,12 +181,12 @@ def test_pyfunc_bundle_roundtrip_and_unseen_inference(tmp_path: Path) -> None:
     assert isinstance(unwrapped_norm, VecNormalize)
     assert unwrapped_norm.training is False
     assert unwrapped_norm.norm_reward is False
-    assert unwrapped_cfg["obs_dim"] == obs_dim
-    assert unwrapped_cfg["feature_names"] == feature_names
-    assert unwrapped_cfg["reward_fn"] == "reward_step_excess_log_return"
-    assert unwrapped_cfg["success_fn"] == "success_vs_buy_and_hold"
-    assert "git_commit" in unwrapped_cfg
-    assert "package_versions" in unwrapped_cfg
+    assert unwrapped_cfg.obs_dim == obs_dim
+    assert list(unwrapped_cfg.feature_names) == feature_names
+    assert unwrapped_cfg.reward_fn == "reward_step_excess_log_return"
+    assert unwrapped_cfg.success_fn == "success_vs_buy_and_hold"
+    assert unwrapped_cfg.git_commit is not None
+    assert isinstance(unwrapped_cfg.package_versions, dict)
     unwrapped_norm.close()
 
 
@@ -227,7 +228,7 @@ def test_learn_artifact_logging_and_evaluation_run_id(tmp_path: Path) -> None:
     scenarios = ("range_bound", "steady_grind")
 
     vec_env, _ = build_training_env(
-        scenarios=scenarios,
+        env_config=EnvConfig(scenarios=scenarios),
         envs_per_scenario=1,
         log_dir=log_dir,
         gamma=0.995,
@@ -293,6 +294,7 @@ def test_learn_artifact_logging_and_evaluation_run_id(tmp_path: Path) -> None:
             env_config=env_config,
             log_dir=log_dir,
             eval_seed=1001,
+            training_config=TrainingConfig(env=env_config, log_dir=log_dir),
         )
 
     client = mlflow.tracking.MlflowClient(tracking_uri=tracking_uri)
@@ -304,6 +306,8 @@ def test_learn_artifact_logging_and_evaluation_run_id(tmp_path: Path) -> None:
     }
     log_names = {a.path for a in client.list_artifacts(run_id, path="logs")}
     assert "logs/progress.csv" in log_names
+    cfg_names = {a.path for a in client.list_artifacts(run_id, path="config")}
+    assert "config/training_config.yaml" in cfg_names
 
     # Verify CLI arg parsing & --run-id evaluation (without logging back to MLflow)
     parsed = parse_args(["--run-id", run_id, "--n-episodes", "2", "--seed", "7"])
