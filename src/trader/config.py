@@ -20,6 +20,7 @@ from trader.rewards import (
     reward_step_excess_return,
     reward_vs_baseline_ratio,
 )
+from trader.signals import DEFAULT_FEATURE_SET, FeatureSet
 
 if TYPE_CHECKING:
     from trader.environment import SuccessFn
@@ -84,6 +85,7 @@ class EnvConfig(BaseModel):
     )
     gbm_kwargs: dict[str, Any] | None = None
     dt: float | None = Field(default=None, gt=0.0)
+    feature_set: FeatureSet = DEFAULT_FEATURE_SET
     reward_fn: str = "reward_step_excess_log_return"
     success_fn: str = "success_vs_buy_and_hold"
 
@@ -92,6 +94,39 @@ class EnvConfig(BaseModel):
     obs_dim: int | None = Field(default=None, ge=1)
     git_commit: str | None = None
     package_versions: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _infer_legacy_feature_set(cls, data: Any) -> Any:
+        """Infer ``feature_set='v1'`` for legacy 40-dim sub-daily env_config.json dicts."""
+        if not isinstance(data, dict) or data.get("feature_set") is not None:
+            return data
+
+        raw_dt = data.get("dt")
+        if raw_dt is None and isinstance(data.get("gbm_kwargs"), dict):
+            raw_dt = data["gbm_kwargs"].get("dt")
+        try:
+            is_subdaily = raw_dt is not None and float(raw_dt) < 1.0
+        except (TypeError, ValueError):
+            is_subdaily = False
+
+        if not is_subdaily:
+            return data
+
+        inferred_v1 = False
+        raw_names = data.get("feature_names")
+        if raw_names:
+            inferred_v1 = "norm_log_ret_200d" not in set(raw_names)
+        elif data.get("obs_dim") is not None:
+            expected_v1_dim = 43 if bool(data.get("include_sunk_cost_features")) else 40
+            try:
+                inferred_v1 = int(data["obs_dim"]) == expected_v1_dim
+            except (TypeError, ValueError):
+                inferred_v1 = False
+
+        if inferred_v1:
+            return {**data, "feature_set": "v1"}
+        return data
 
     @field_validator("scenarios", mode="before")
     @classmethod
@@ -375,6 +410,7 @@ class TrainingConfig(BaseModel):
             "log_ret_window": self.env.log_ret_window,
             "zscore_window": self.env.zscore_window,
             "include_sunk_cost_features": self.env.include_sunk_cost_features,
+            "feature_set": self.env.feature_set,
             "obs_dim": self.env.obs_dim,
             "reward_fn": self.env.reward_fn,
             "success_fn": self.env.success_fn,

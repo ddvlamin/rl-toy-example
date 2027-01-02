@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from typing import Literal
 
 import numpy as np
 import pandas as pd
 from numpy.lib.stride_tricks import sliding_window_view
 
 from trader.random_walk import DT_DAILY, DT_MINUTE, MINUTES_PER_DAY
+
+FeatureSet = Literal["v1", "v2"]
+DEFAULT_FEATURE_SET: FeatureSet = "v2"
+VALID_FEATURE_SETS: tuple[str, ...] = ("v1", "v2")
 
 EPSILON: float = 1e-8
 VR_LAG: int = 5
@@ -25,8 +30,10 @@ FAST_REGIME_WINDOW: int = 20
 _MIN_MULTISCALE_DT: float = 1.0 / 86_400.0
 
 # Multi-scale calendar horizons (in days) used for minute/sub-minute dt.
+# "v1": legacy 39-feature (14d warmup) schema for backward compatibility.
+# "v2": 49-feature (200d warmup) schema adding 50d/200d macro horizons.
 # See docs/signals.md for design rationale, scaling math, and causality guarantees.
-_MULTISCALE_RETURN_HORIZONS_DAYS: tuple[tuple[str, float], ...] = (
+_MULTISCALE_RETURN_HORIZONS_V1: tuple[tuple[str, float], ...] = (
     ("1m", DT_MINUTE),
     ("5m", 5.0 / MINUTES_PER_DAY),
     ("15m", 15.0 / MINUTES_PER_DAY),
@@ -35,6 +42,9 @@ _MULTISCALE_RETURN_HORIZONS_DAYS: tuple[tuple[str, float], ...] = (
     ("1d", 1.0),
     ("1w", 7.0),
     ("2w", 14.0),
+)
+_MULTISCALE_RETURN_HORIZONS_V2: tuple[tuple[str, float], ...] = (
+    *_MULTISCALE_RETURN_HORIZONS_V1,
     ("50d", 50.0),
     ("200d", 200.0),
 )
@@ -48,18 +58,24 @@ _MULTISCALE_BB_HORIZONS_DAYS: tuple[tuple[str, float], ...] = (
     ("1d", 1.0),
     ("1w", 7.0),
 )
-_MULTISCALE_EMA_HORIZONS_DAYS: tuple[tuple[str, float], ...] = (
+_MULTISCALE_EMA_HORIZONS_V1: tuple[tuple[str, float], ...] = (
     ("1h", 1.0 / 24.0),
     ("1d", 1.0),
     ("1w", 7.0),
     ("2w", 14.0),
+)
+_MULTISCALE_EMA_HORIZONS_V2: tuple[tuple[str, float], ...] = (
+    *_MULTISCALE_EMA_HORIZONS_V1,
     ("50d", 50.0),
     ("200d", 200.0),
 )
-_MULTISCALE_EMA_CROSSES: tuple[tuple[str, str], ...] = (
+_MULTISCALE_EMA_CROSSES_V1: tuple[tuple[str, str], ...] = (
     ("1h", "1d"),
     ("1d", "1w"),
     ("1w", "2w"),
+)
+_MULTISCALE_EMA_CROSSES_V2: tuple[tuple[str, str], ...] = (
+    *_MULTISCALE_EMA_CROSSES_V1,
     ("2w", "50d"),
     ("50d", "200d"),
 )
@@ -73,10 +89,13 @@ _MULTISCALE_AUTOCORR_SPECS_DAYS: tuple[tuple[str, float, float], ...] = (
     ("1h_1w", 1.0 / 24.0, 7.0),
     ("1d_2w", 1.0, 14.0),
 )
-_MULTISCALE_PULLBACK_SPECS_DAYS: tuple[tuple[str, float], ...] = (
+_MULTISCALE_PULLBACK_SPECS_V1: tuple[tuple[str, float], ...] = (
     ("4h", 4.0 / 24.0),
     ("1d", 1.0),
     ("1w", 7.0),
+)
+_MULTISCALE_PULLBACK_SPECS_V2: tuple[tuple[str, float], ...] = (
+    *_MULTISCALE_PULLBACK_SPECS_V1,
     ("50d", 50.0),
 )
 
@@ -536,11 +555,24 @@ def _compute_daily_features(
     return feature_matrix, feature_names, start_step
 
 
+def _validate_feature_set(feature_set: str) -> FeatureSet:
+    """Validate that ``feature_set`` is a known multi-scale schema version."""
+    if feature_set not in VALID_FEATURE_SETS:
+        raise ValueError(
+            f"Unsupported feature_set={feature_set!r}. "
+            f"Available: {list(VALID_FEATURE_SETS)}."
+        )
+    return feature_set  # type: ignore[return-value]
+
+
 def _compute_multiscale_features(
     prices_arr: np.ndarray,
     dt: float,
+    *,
+    feature_set: FeatureSet = DEFAULT_FEATURE_SET,
 ) -> tuple[np.ndarray, list[str], int]:
     """Compute O(N) multi-scale stationary features for minute/sub-minute dt."""
+    include_macro = feature_set == "v2"
     n = prices_arr.shape[0]
     inv_dt = 1.0 / dt
     sqrt_inv_dt = math.sqrt(inv_dt)
@@ -549,8 +581,6 @@ def _compute_multiscale_features(
     w_1d = _steps_for_days(1.0, dt, minimum=2)
     w_1w = _steps_for_days(7.0, dt, minimum=2)
     w_2w = _steps_for_days(14.0, dt, minimum=2)
-    w_50d = _steps_for_days(50.0, dt, minimum=2)
-    w_200d = _steps_for_days(200.0, dt, minimum=2)
 
     log_prices, log_ret = _compute_log_prices_and_returns(prices_arr)
 
@@ -559,27 +589,52 @@ def _compute_multiscale_features(
     mean_1d, std_1d, var_1d = _compute_rolling_return_moments(log_ret, window=w_1d)
     mean_1w, std_1w, var_1w = _compute_rolling_return_moments(log_ret, window=w_1w)
     mean_2w, std_2w, var_2w = _compute_rolling_return_moments(log_ret, window=w_2w)
-    mean_50d, std_50d, var_50d = _compute_rolling_return_moments(log_ret, window=w_50d)
-    mean_200d, std_200d, var_200d = _compute_rolling_return_moments(
-        log_ret, window=w_200d
-    )
-    moments_by_window = {
+    moments_by_window: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {
         "1d": (mean_1d, std_1d, var_1d),
         "1w": (mean_1w, std_1w, var_1w),
         "2w": (mean_2w, std_2w, var_2w),
-        "50d": (mean_50d, std_50d, var_50d),
-        "200d": (mean_200d, std_200d, var_200d),
     }
+
+    warmup_candidates: list[int] = [w_1h, w_1d, w_1w, w_2w]
+    std_50d: np.ndarray | None = None
+    if include_macro:
+        w_50d = _steps_for_days(50.0, dt, minimum=2)
+        w_200d = _steps_for_days(200.0, dt, minimum=2)
+        mean_50d, std_50d, var_50d = _compute_rolling_return_moments(
+            log_ret, window=w_50d
+        )
+        mean_200d, std_200d, var_200d = _compute_rolling_return_moments(
+            log_ret, window=w_200d
+        )
+        moments_by_window["50d"] = (mean_50d, std_50d, var_50d)
+        moments_by_window["200d"] = (mean_200d, std_200d, var_200d)
+        warmup_candidates.extend([w_50d, w_200d])
 
     exp_var_1 = _compute_expanding_return_variance(log_ret)
     exp_vol = np.sqrt(exp_var_1) * sqrt_inv_dt
 
     columns: list[np.ndarray] = []
     feature_names: list[str] = []
-    warmup_candidates: list[int] = [w_1h, w_1d, w_1w, w_2w, w_50d, w_200d]
+
+    return_horizons = (
+        _MULTISCALE_RETURN_HORIZONS_V2
+        if include_macro
+        else _MULTISCALE_RETURN_HORIZONS_V1
+    )
+    ema_horizons = (
+        _MULTISCALE_EMA_HORIZONS_V2 if include_macro else _MULTISCALE_EMA_HORIZONS_V1
+    )
+    ema_crosses = (
+        _MULTISCALE_EMA_CROSSES_V2 if include_macro else _MULTISCALE_EMA_CROSSES_V1
+    )
+    pullback_specs = (
+        _MULTISCALE_PULLBACK_SPECS_V2
+        if include_macro
+        else _MULTISCALE_PULLBACK_SPECS_V1
+    )
 
     # 1. Multi-horizon Brownian-scaled log returns (no drift subtraction).
-    for label, days in _MULTISCALE_RETURN_HORIZONS_DAYS:
+    for label, days in return_horizons:
         lag = _steps_for_days(days, dt, minimum=1)
         r_h = np.full(n, np.nan, dtype=np.float64)
         if n > lag:
@@ -605,7 +660,7 @@ def _compute_multiscale_features(
 
     # 4. Multi-scale EMA trend distances and spreads.
     emas: dict[str, np.ndarray] = {}
-    for label, days in _MULTISCALE_EMA_HORIZONS_DAYS:
+    for label, days in ema_horizons:
         span = _steps_for_days(days, dt, minimum=1)
         ema_arr = _compute_ema(prices_arr, span=span)
         emas[label] = ema_arr
@@ -613,7 +668,7 @@ def _compute_multiscale_features(
         feature_names.append(f"dist_ema_{label}")
         warmup_candidates.append(span - 1)
 
-    for fast_label, slow_label in _MULTISCALE_EMA_CROSSES:
+    for fast_label, slow_label in ema_crosses:
         ema_fast = emas[fast_label]
         ema_slow = emas[slow_label]
         columns.append((ema_fast - ema_slow) / (ema_slow + EPSILON))
@@ -647,16 +702,19 @@ def _compute_multiscale_features(
         feature_names.append(f"drift_to_noise_{label}")
 
     # 7. Multi-scale dailyized realized volatility (granularity-invariant).
-    columns.extend(
-        [
-            std_1h * sqrt_inv_dt,
-            std_1d * sqrt_inv_dt,
-            std_1w * sqrt_inv_dt,
-            std_50d * sqrt_inv_dt,
-            exp_vol,
-        ]
-    )
-    feature_names.extend(["vol_1h", "vol_1d", "vol_1w", "vol_50d", "exp_vol"])
+    vol_cols = [
+        std_1h * sqrt_inv_dt,
+        std_1d * sqrt_inv_dt,
+        std_1w * sqrt_inv_dt,
+    ]
+    vol_names = ["vol_1h", "vol_1d", "vol_1w"]
+    if include_macro and std_50d is not None:
+        vol_cols.append(std_50d * sqrt_inv_dt)
+        vol_names.append("vol_50d")
+    vol_cols.append(exp_vol)
+    vol_names.append("exp_vol")
+    columns.extend(vol_cols)
+    feature_names.extend(vol_names)
 
     # 8. Multi-scale lagged return autocorrelation + expanding 1d autocorrelation.
     for label, lag_days, win_days in _MULTISCALE_AUTOCORR_SPECS_DAYS:
@@ -675,7 +733,7 @@ def _compute_multiscale_features(
     warmup_candidates.append(exp_ac_first)
 
     # 9. Multi-scale mean fractional pullback from rolling peak.
-    for label, days in _MULTISCALE_PULLBACK_SPECS_DAYS:
+    for label, days in pullback_specs:
         pb_win = _steps_for_days(days, dt, minimum=1)
         pb_col, pb_first = _compute_mean_pullback(
             prices_arr, pullback_window=pb_win, mean_window=pb_win
@@ -695,6 +753,7 @@ def compute_stationary_price_features(
     zscore_window: int = 60,
     *,
     dt: float = DT_DAILY,
+    feature_set: str = DEFAULT_FEATURE_SET,
 ) -> tuple[np.ndarray, list[str], int]:
     """Compute causal, stationary technical features from a 1D price signal.
 
@@ -703,12 +762,11 @@ def compute_stationary_price_features(
     ``log_ret_window`` and ``zscore_window`` for full backwards compatibility.
 
     When ``1/86400 <= dt <= 1/1440`` (minute or sub-minute resolution, e.g.,
-    ``dt = 1 / 1440`` for 1-minute data), computes a 49-feature multi-scale
-    vector spanning minutes, hours, days, weeks, and macro 50d/200d horizons
-    (200 days warmup = 288,000 steps at 1-minute resolution). All rolling and
-    expanding statistics run in O(N) time via vectorized pandas Cython primitives.
-    In multi-scale mode, ``log_ret_window`` and ``zscore_window`` are still
-    validated but superseded by the calendar horizons documented in ``docs/signals.md``.
+    ``dt = 1 / 1440`` for 1-minute data), computes a multi-scale vector selected
+    by ``feature_set``:
+    - ``"v1"``: legacy 39-feature schema (14d warmup = 20,160 steps at 1m).
+    - ``"v2"`` (default): 49-feature schema adding 50d/200d macro horizons
+      (200d warmup = 288,000 steps at 1m).
 
     Args:
         prices: Strictly positive, finite 1D sequence of asset prices.
@@ -718,12 +776,15 @@ def compute_stationary_price_features(
             and ``autocorr_1``.
         dt: Time step size in days: ``1.0`` (daily) or ``1/86400 <= dt <= 1/1440``
             (minute/sub-minute). Defaults to ``DT_DAILY`` (``1.0``).
+        feature_set: Multi-scale feature schema version (``"v1"`` or ``"v2"``).
+            Defaults to ``"v2"``.
 
     Returns:
         A tuple ``(feature_matrix, feature_names, start_step)`` where warmup
         rows ``[:start_step]`` contain ``NaN`` and rows ``[start_step:]`` are
         guaranteed finite.
     """
+    validated_set = _validate_feature_set(feature_set)
     prices_arr = _validate_price_inputs(prices, log_ret_window, zscore_window, dt=dt)
     dt_val = float(dt)
     if dt_val == DT_DAILY:
@@ -732,7 +793,9 @@ def compute_stationary_price_features(
             log_ret_window=log_ret_window,
             zscore_window=zscore_window,
         )
-    return _compute_multiscale_features(prices_arr, dt=dt_val)
+    return _compute_multiscale_features(
+        prices_arr, dt=dt_val, feature_set=validated_set
+    )
 
 
 def build_stationary_features(
@@ -742,6 +805,7 @@ def build_stationary_features(
     zscore_window: int = 60,
     *,
     dt: float = DT_DAILY,
+    feature_set: str = DEFAULT_FEATURE_SET,
 ) -> pd.DataFrame:
     """Build stationary, zero-centered price features as a clean DataFrame.
 
@@ -752,6 +816,8 @@ def build_stationary_features(
         zscore_window: Trailing estimation window ``W`` (``W >= k``) for daily mode.
         dt: Time step size in days: ``1.0`` (daily) or ``1/86400 <= dt <= 1/1440``
             (minute/sub-minute). Defaults to ``DT_DAILY`` (``1.0``).
+        feature_set: Multi-scale feature schema version (``"v1"`` or ``"v2"``).
+            Defaults to ``"v2"``.
 
     Returns:
         DataFrame indexed like ``df`` with warmup ``NaN`` rows dropped.
@@ -764,6 +830,7 @@ def build_stationary_features(
         log_ret_window=log_ret_window,
         zscore_window=zscore_window,
         dt=dt,
+        feature_set=feature_set,
     )
     features = pd.DataFrame(feature_matrix, index=df.index, columns=feature_names)
     return features.dropna()

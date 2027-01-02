@@ -839,6 +839,18 @@ def test_gbm_scenarios_forwards_gbm_kwargs_for_minute_resolution() -> None:
             gbm_kwargs={"dt": DT_MINUTE, "duration_days": 1.0},
         )
 
+    # Legacy feature_set='v1' preserves 40-dim obs and 14-day warmup
+    env_v1 = CryptoTraderEnv(
+        gbm_scenarios=("range_bound",),
+        gbm_kwargs={"dt": DT_MINUTE, "duration_days": 16.0},
+        feature_set="v1",
+    )
+    assert env_v1.start_step == 14 * MINUTES_PER_DAY
+    assert env_v1.observation_space.shape == (40,)
+    obs_v1, _ = env_v1.reset(seed=7)
+    assert obs_v1.shape == (40,)
+    assert np.all(np.isfinite(obs_v1))
+
 
 def test_env_explicit_dt_overrides_gbm_kwargs_and_rejects_invalid_dt() -> None:
     """Verify explicit dt overrides gbm_kwargs['dt'] and rejects bool/non-numeric."""
