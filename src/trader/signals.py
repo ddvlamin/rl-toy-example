@@ -35,6 +35,8 @@ _MULTISCALE_RETURN_HORIZONS_DAYS: tuple[tuple[str, float], ...] = (
     ("1d", 1.0),
     ("1w", 7.0),
     ("2w", 14.0),
+    ("50d", 50.0),
+    ("200d", 200.0),
 )
 _MULTISCALE_RSI_HORIZONS_DAYS: tuple[tuple[str, float], ...] = (
     ("1h", 1.0 / 24.0),
@@ -51,11 +53,15 @@ _MULTISCALE_EMA_HORIZONS_DAYS: tuple[tuple[str, float], ...] = (
     ("1d", 1.0),
     ("1w", 7.0),
     ("2w", 14.0),
+    ("50d", 50.0),
+    ("200d", 200.0),
 )
 _MULTISCALE_EMA_CROSSES: tuple[tuple[str, str], ...] = (
     ("1h", "1d"),
     ("1d", "1w"),
     ("1w", "2w"),
+    ("2w", "50d"),
+    ("50d", "200d"),
 )
 _MULTISCALE_VR_SPECS_DAYS: tuple[tuple[str, float, float], ...] = (
     ("15m_1d", 15.0 / MINUTES_PER_DAY, 1.0),
@@ -71,6 +77,7 @@ _MULTISCALE_PULLBACK_SPECS_DAYS: tuple[tuple[str, float], ...] = (
     ("4h", 4.0 / 24.0),
     ("1d", 1.0),
     ("1w", 7.0),
+    ("50d", 50.0),
 )
 
 
@@ -542,6 +549,8 @@ def _compute_multiscale_features(
     w_1d = _steps_for_days(1.0, dt, minimum=2)
     w_1w = _steps_for_days(7.0, dt, minimum=2)
     w_2w = _steps_for_days(14.0, dt, minimum=2)
+    w_50d = _steps_for_days(50.0, dt, minimum=2)
+    w_200d = _steps_for_days(200.0, dt, minimum=2)
 
     log_prices, log_ret = _compute_log_prices_and_returns(prices_arr)
 
@@ -550,10 +559,16 @@ def _compute_multiscale_features(
     mean_1d, std_1d, var_1d = _compute_rolling_return_moments(log_ret, window=w_1d)
     mean_1w, std_1w, var_1w = _compute_rolling_return_moments(log_ret, window=w_1w)
     mean_2w, std_2w, var_2w = _compute_rolling_return_moments(log_ret, window=w_2w)
+    mean_50d, std_50d, var_50d = _compute_rolling_return_moments(log_ret, window=w_50d)
+    mean_200d, std_200d, var_200d = _compute_rolling_return_moments(
+        log_ret, window=w_200d
+    )
     moments_by_window = {
         "1d": (mean_1d, std_1d, var_1d),
         "1w": (mean_1w, std_1w, var_1w),
         "2w": (mean_2w, std_2w, var_2w),
+        "50d": (mean_50d, std_50d, var_50d),
+        "200d": (mean_200d, std_200d, var_200d),
     }
 
     exp_var_1 = _compute_expanding_return_variance(log_ret)
@@ -561,7 +576,7 @@ def _compute_multiscale_features(
 
     columns: list[np.ndarray] = []
     feature_names: list[str] = []
-    warmup_candidates: list[int] = [w_1h, w_1d, w_1w, w_2w]
+    warmup_candidates: list[int] = [w_1h, w_1d, w_1w, w_2w, w_50d, w_200d]
 
     # 1. Multi-horizon Brownian-scaled log returns (no drift subtraction).
     for label, days in _MULTISCALE_RETURN_HORIZONS_DAYS:
@@ -637,10 +652,11 @@ def _compute_multiscale_features(
             std_1h * sqrt_inv_dt,
             std_1d * sqrt_inv_dt,
             std_1w * sqrt_inv_dt,
+            std_50d * sqrt_inv_dt,
             exp_vol,
         ]
     )
-    feature_names.extend(["vol_1h", "vol_1d", "vol_1w", "exp_vol"])
+    feature_names.extend(["vol_1h", "vol_1d", "vol_1w", "vol_50d", "exp_vol"])
 
     # 8. Multi-scale lagged return autocorrelation + expanding 1d autocorrelation.
     for label, lag_days, win_days in _MULTISCALE_AUTOCORR_SPECS_DAYS:
@@ -687,12 +703,12 @@ def compute_stationary_price_features(
     ``log_ret_window`` and ``zscore_window`` for full backwards compatibility.
 
     When ``1/86400 <= dt <= 1/1440`` (minute or sub-minute resolution, e.g.,
-    ``dt = 1 / 1440`` for 1-minute data), computes a 39-feature multi-scale
-    vector spanning minutes, hours, days, and weeks (up to 14 days warmup =
-    20,160 steps at 1-minute resolution). All rolling and expanding statistics
-    run in O(N) time via vectorized pandas Cython primitives. In multi-scale
-    mode, ``log_ret_window`` and ``zscore_window`` are still validated but
-    superseded by the calendar horizons documented in ``docs/signals.md``.
+    ``dt = 1 / 1440`` for 1-minute data), computes a 49-feature multi-scale
+    vector spanning minutes, hours, days, weeks, and macro 50d/200d horizons
+    (200 days warmup = 288,000 steps at 1-minute resolution). All rolling and
+    expanding statistics run in O(N) time via vectorized pandas Cython primitives.
+    In multi-scale mode, ``log_ret_window`` and ``zscore_window`` are still
+    validated but superseded by the calendar horizons documented in ``docs/signals.md``.
 
     Args:
         prices: Strictly positive, finite 1D sequence of asset prices.

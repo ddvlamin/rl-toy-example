@@ -84,11 +84,11 @@ def test_evaluate_scenarios_batch_with_vec_normalize(tmp_path: Path) -> None:
 
 
 def test_evaluate_scenarios_batch_with_minute_gbm_kwargs(tmp_path: Path) -> None:
-    """Verify batched evaluation matches 40-dim minute-resolution training envs."""
+    """Verify batched evaluation matches 50-dim minute-resolution training envs."""
     from trader.random_walk import DT_MINUTE
 
     scenarios = ("range_bound",)
-    gbm_kwargs = {"dt": DT_MINUTE, "duration_days": 14.05}
+    gbm_kwargs = {"dt": DT_MINUTE, "duration_days": 200.05}
     train_env_config = EnvConfig(scenarios=scenarios, gbm_kwargs=gbm_kwargs)
     vec_env, _ = build_training_env(
         env_config=train_env_config,

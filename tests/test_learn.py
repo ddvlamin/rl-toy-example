@@ -135,7 +135,7 @@ def test_build_training_env_forwards_gbm_kwargs(tmp_path: Path) -> None:
     """Verify build_training_env forwards gbm_kwargs (e.g. minute resolution)."""
     from trader.random_walk import DT_MINUTE, MINUTES_PER_DAY
 
-    duration_days = 16.0
+    duration_days = 202.0
     env, episode_length = build_training_env(
         env_config=EnvConfig(
             scenarios=("range_bound",),
@@ -147,7 +147,7 @@ def test_build_training_env_forwards_gbm_kwargs(tmp_path: Path) -> None:
     )
     try:
         start_step = int(env.get_attr("start_step")[0])
-        assert start_step == 14 * MINUTES_PER_DAY
+        assert start_step == 200 * MINUTES_PER_DAY
         assert episode_length == int(duration_days * MINUTES_PER_DAY) - start_step - 1
     finally:
         env.close()

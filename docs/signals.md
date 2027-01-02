@@ -12,7 +12,7 @@ The legacy daily pipeline uses bar-count lookbacks (`log_ret_window = 10`, `RSI 
 - **Drift is drowned by diffusion:** At 1-minute scale, $\sigma_{\min} = \sigma_{\text{day}}/\sqrt{1440}$ is ~38× larger relative to $\mu_{\min} = \mu_{\text{day}}/1440$ than on daily bars.
 - **Quadratic / $O(N \cdot W)$ rolling costs blow up:** Naive `sliding_window_view` reductions over $N = 525{,}600$ steps and $W = 20{,}160$ require tens of gigabytes of temporary memory.
 
-Passing `dt` (in days) into `compute_stationary_price_features(..., dt=DT_MINUTE)` or `build_stationary_features(..., dt=DT_MINUTE)` switches cleanly to a **39-feature multi-scale pipeline** anchored in calendar time (minutes → hours → days → weeks), implemented entirely with $O(N)$ vectorized NumPy and Cython-backed `pandas` rolling/expanding/EWM primitives (no Python loops over the price series).
+Passing `dt` (in days) into `compute_stationary_price_features(..., dt=DT_MINUTE)` or `build_stationary_features(..., dt=DT_MINUTE)` switches cleanly to a **49-feature multi-scale pipeline** anchored in calendar time (minutes → hours → days → weeks → 50d/200d macro), implemented entirely with $O(N)$ vectorized NumPy and Cython-backed `pandas` rolling/expanding/EWM primitives (no Python loops over the price series).
 
 When `dt == 1.0` (the default), the legacy daily schema (`log_ret_window + 16` features, documented in [`environment.md`](environment.md)) is preserved identically for backwards compatibility.
 
@@ -20,28 +20,28 @@ When `dt == 1.0` (the default), the legacy daily schema (`log_ret_window + 16` f
 
 ## 2. Multi-Scale Feature Specification (`1/86400 <= dt <= 1/1440`)
 
-Calendar horizons $h_{\text{days}}$ are converted to integer bar counts via `max(minimum, round(h_days / dt))`. At `dt = DT_MINUTE = 1/1440`, the exact bar counts are: `1m = 1`, `5m = 5`, `15m = 15`, `1h = 60`, `4h = 240`, `1d = 1,440`, `1w = 10,080`, `2w = 20,160`.
+Calendar horizons $h_{\text{days}}$ are converted to integer bar counts via `max(minimum, round(h_days / dt))`. At `dt = DT_MINUTE = 1/1440`, the exact bar counts are: `1m = 1`, `5m = 5`, `15m = 15`, `1h = 60`, `4h = 240`, `1d = 1,440`, `1w = 10,080`, `2w = 20,160`, `50d = 72,000`, `200d = 288,000`.
 
 Let $P_t > 0$, $\ell_t = \ln P_t$, $r_t = \ell_t - \ell_{t-1}$, $r^{(q)}_t = \ell_t - \ell_{t-q}$, $\epsilon = 10^{-8}$, and $\epsilon_{\text{vr}} = 10^{-12}$.
 
 | Group | Feature Name(s) | Horizon / Window | Formula & Rationale | Range |
 | :--- | :--- | :--- | :--- | :--- |
-| **Log Returns** (8) | `norm_log_ret_{1m,5m,15m,1h,4h,1d,1w,2w}` | Lag $h \in \{1\text{m}, 5\text{m}, 15\text{m}, 1\text{h}, 4\text{h}, 1\text{d}, 1\text{w}, 2\text{w}\}$, scale ref `1w` | $r^{(h)}_t / (\sigma_{\text{1w}, t}\sqrt{h} + \epsilon)$. Brownian-scaled without drift subtraction so random-walk variance is $\approx 1$ at every scale while preserving trend direction and mean-reversion damping. | Unbounded ($\approx [-3, 3]$) |
+| **Log Returns** (10) | `norm_log_ret_{1m,5m,15m,1h,4h,1d,1w,2w,50d,200d}` | Lag $h \in \{1\text{m}, 5\text{m}, 15\text{m}, 1\text{h}, 4\text{h}, 1\text{d}, 1\text{w}, 2\text{w}, 50\text{d}, 200\text{d}\}$, scale ref `1w` | $r^{(h)}_t / (\sigma_{\text{1w}, t}\sqrt{h} + \epsilon)$. Brownian-scaled without drift subtraction so random-walk variance is $\approx 1$ at every scale while preserving trend direction and mean-reversion damping. | Unbounded ($\approx [-3, 3]$) |
 | **Wilder RSI** (3) | `rsi_{1h,1d,14d}_centered` | $\alpha = 1/W$, $W \in \{1\text{h}, 1\text{d}, 14\text{d}\}$ | $\text{RSI}_W / 100 - 0.5$. Spans intraday overbought/oversold, swing cycles, and classic 14-day momentum. | $[-0.5, 0.5]$ |
 | **Bollinger %B** (3) | `bb_pct_b_{1h,1d,1w}` | $W \in \{1\text{h}, 1\text{d}, 1\text{w}\}$, $2\sigma$ bands | $(P_t - (\text{SMA}_W - 2s_W)) / (4 s_W + \epsilon) - 0.5$. Captures short-term breakouts vs. weekly range position. | Centered at $0$ |
-| **EMA Distances** (4) | `dist_ema_{1h,1d,1w,2w}` | Span $W \in \{1\text{h}, 1\text{d}, 1\text{w}, 2\text{w}\}$ | $(P_t - \text{EMA}_W) / (\text{EMA}_W + \epsilon)$. Smooth, lag-efficient trend deviation across intraday, daily, and weekly scales. | Ratio |
-| **EMA Crosses** (3) | `ema_cross_{1h_1d,1d_1w,1w_2w}` | Pairs `(1h,1d)`, `(1d,1w)`, `(1w,2w)` | $(\text{EMA}_{\text{fast}} - \text{EMA}_{\text{slow}}) / (\text{EMA}_{\text{slow}} + \epsilon)$. Encodes multi-scale trend alignment and regime transitions. | Ratio |
+| **EMA Distances** (6) | `dist_ema_{1h,1d,1w,2w,50d,200d}` | Span $W \in \{1\text{h}, 1\text{d}, 1\text{w}, 2\text{w}, 50\text{d}, 200\text{d}\}$ | $(P_t - \text{EMA}_W) / (\text{EMA}_W + \epsilon)$. Smooth, lag-efficient trend deviation across intraday, swing, medium (50d), and secular (200d) scales. | Ratio |
+| **EMA Crosses** (5) | `ema_cross_{1h_1d,1d_1w,1w_2w,2w_50d,50d_200d}` | Pairs `(1h,1d)`, `(1d,1w)`, `(1w,2w)`, `(2w,50d)`, `(50d,200d)` | $(\text{EMA}_{\text{fast}} - \text{EMA}_{\text{slow}}) / (\text{EMA}_{\text{slow}} + \epsilon)$. Encodes multi-scale trend alignment including the classic 50d/200d Golden/Death Cross. | Ratio |
 | **Variance Ratio** (4) | `log_vr_{15m_1d,4h_1w,1d_2w}`, `exp_log_vr_1d` | `(lag, window)` = `(15m,1d)`, `(4h,1w)`, `(1d,2w)`, `(1d, expanding)` | $\text{clip}(\ln((\text{Var}(r^{(q)}) + q\epsilon_{\text{vr}}) / (q(\text{Var}(r) + \epsilon_{\text{vr}}))), -1, 1)$. The `1d` lag over `2w` / expanding window matches the 3–4 day OU half-life while `15m_1d` detects intraday whipsaw. | $[-1, 1]$ |
-| **Drift-to-Noise** (3) | `drift_to_noise_{1d,1w,2w}` | $W \in \{1\text{d}, 1\text{w}, 2\text{w}\}$ | $\text{clip}((\mu_W / \Delta t) / (\sigma_W / \sqrt{\Delta t} + \epsilon), -1, 1)$. Dailyized Sharpe ratio—invariant to sampling granularity `dt`. | $[-1, 1]$ |
-| **Realized Volatility** (4) | `vol_{1h,1d,1w}`, `exp_vol` | $W \in \{1\text{h}, 1\text{d}, 1\text{w}, \text{expanding}\}$ | $\sigma_W / \sqrt{\Delta t}$. Dailyized volatility—granularity-invariant and exposes vol compression/spikes (e.g., breakouts, crashes). | $[0, \infty)$ |
+| **Drift-to-Noise** (5) | `drift_to_noise_{1d,1w,2w,50d,200d}` | $W \in \{1\text{d}, 1\text{w}, 2\text{w}, 50\text{d}, 200\text{d}\}$ | $\text{clip}((\mu_W / \Delta t) / (\sigma_W / \sqrt{\Delta t} + \epsilon), -1, 1)$. Dailyized Sharpe ratio—invariant to sampling granularity `dt`. | $[-1, 1]$ |
+| **Realized Volatility** (5) | `vol_{1h,1d,1w,50d}`, `exp_vol` | $W \in \{1\text{h}, 1\text{d}, 1\text{w}, 50\text{d}, \text{expanding}\}$ | $\sigma_W / \sqrt{\Delta t}$. Dailyized volatility—granularity-invariant and exposes vol compression/spikes (e.g., breakouts, crashes). | $[0, \infty)$ |
 | **Autocorrelation** (4) | `autocorr_{15m_1d,1h_1w,1d_2w}`, `exp_autocorr_1d` | `(lag, window)` = `(15m,1d)`, `(1h,1w)`, `(1d,2w)`, `(1d, expanding)` | Pearson correlation between non-overlapping consecutive returns $(r^{(q)}_{t-q}, r^{(q)}_t)$ computed via `cov / (sqrt(var_u * var_v) + eps)`, clipped to $[-1, 1]$. Directly exposes mean reversion (`< 0`) vs. momentum (`> 0`). | $[-1, 1]$ |
-| **Mean Pullback** (3) | `mean_pullback_{4h,1d,1w}` | Peak window = Mean window $\in \{4\text{h}, 1\text{d}, 1\text{w}\}$ | Trailing mean of $(M_{W, t} - P_t)/(M_{W, t} + \epsilon)$ where $M_{W, t} = \max_{0 \le i < W} P_{t-i}$. Preserves absolute dip scale erased by Z-scoring for fee-aware swing sizing. | $[0, 1)$ |
+| **Mean Pullback** (4) | `mean_pullback_{4h,1d,1w,50d}` | Peak window = Mean window $\in \{4\text{h}, 1\text{d}, 1\text{w}, 50\text{d}\}$ | Trailing mean of $(M_{W, t} - P_t)/(M_{W, t} + \epsilon)$ where $M_{W, t} = \max_{0 \le i < W} P_{t-i}$. Preserves absolute dip scale erased by Z-scoring for fee-aware swing sizing and medium-term drawdown tracking. | $[0, 1)$ |
 
-**Total:** **39 features** (plus endogenous state features in `CryptoTraderEnv`, e.g., 40 dims by default).
+**Total:** **49 features** (plus endogenous state features in `CryptoTraderEnv`, e.g., 50 dims by default).
 
 ### Warmup Policy
-- Every rolling/EMA/EWM feature requires its **full** calendar lookback before becoming valid (no truncated fake windows disguised as 2-week signals).
-- At `dt = DT_MINUTE`, `start_step = 20,160` bars (**14.0 days** = **3.84%** of a 525,600-step year, leaving **505,440** tradable steps = 351 days).
+- Every rolling/EMA/EWM feature requires its **full** calendar lookback before becoming valid (no truncated fake windows disguised as 200-day signals).
+- At `dt = DT_MINUTE`, `start_step = 288,000` bars (**200.0 days**). Default training configs use `duration_days = 565` (200d warmup + 365d = **525,600** tradable 1-minute steps).
 - `CryptoTraderEnv` raises `ValueError` if a series length is $\le \text{start\_step} + 1$.
 - `CryptoTraderEnv` automatically forwards `gbm_kwargs["dt"]` when generating dynamic GBM paths, and also accepts an explicit `dt=...` keyword argument (which overrides `gbm_kwargs["dt"]`).
 - In multi-scale mode, `log_ret_window` and `zscore_window` are still validated for input safety, but are unused (superseded by the fixed calendar horizons above).
