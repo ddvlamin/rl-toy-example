@@ -160,31 +160,35 @@ def build_env_config(
     success_fn: str | Callable[..., Any] = success_vs_buy_and_hold,
     scenarios: Sequence[str] = (),
     gbm_kwargs: dict[str, Any] | None = None,
+    feature_set: str | None = None,
     git_commit: str | None = None,
     package_versions: dict[str, str] | None = None,
 ) -> EnvConfig:
     """Build a schema-validated ``EnvConfig`` with runtime and provenance metadata."""
-    return EnvConfig(
-        dt=float(dt) if dt is not None else None,
-        decision_interval_steps=int(decision_interval_steps),
-        log_ret_window=int(log_ret_window),
-        zscore_window=int(zscore_window),
-        include_sunk_cost_features=bool(include_sunk_cost_features),
-        transaction_fee_percent=float(transaction_fee_percent),
-        initial_balance=float(initial_balance),
-        feature_names=tuple(feature_names),
-        obs_dim=int(obs_dim),
-        reward_fn=_callable_name(reward_fn),
-        success_fn=_callable_name(success_fn),
-        scenarios=tuple(scenarios),
-        gbm_kwargs=dict(gbm_kwargs) if gbm_kwargs is not None else None,
-        git_commit=git_commit if git_commit is not None else get_git_commit(),
-        package_versions=(
+    payload: dict[str, Any] = {
+        "dt": float(dt) if dt is not None else None,
+        "decision_interval_steps": int(decision_interval_steps),
+        "log_ret_window": int(log_ret_window),
+        "zscore_window": int(zscore_window),
+        "include_sunk_cost_features": bool(include_sunk_cost_features),
+        "transaction_fee_percent": float(transaction_fee_percent),
+        "initial_balance": float(initial_balance),
+        "feature_names": tuple(feature_names),
+        "obs_dim": int(obs_dim),
+        "reward_fn": _callable_name(reward_fn),
+        "success_fn": _callable_name(success_fn),
+        "scenarios": tuple(scenarios),
+        "gbm_kwargs": dict(gbm_kwargs) if gbm_kwargs is not None else None,
+        "git_commit": git_commit if git_commit is not None else get_git_commit(),
+        "package_versions": (
             dict(package_versions)
             if package_versions is not None
             else get_package_versions()
         ),
-    )
+    }
+    if feature_set is not None:
+        payload["feature_set"] = feature_set
+    return EnvConfig.model_validate(payload)
 
 
 def build_inference_env(

@@ -214,6 +214,29 @@ def test_build_inference_env_matches_minute_resolution_config() -> None:
     assert obs.shape == (50,)
     assert env.decision_interval_steps == 15
 
+    # Legacy 40-dim env_config without explicit feature_set auto-selects 'v1' (14d warmup)
+    legacy_gbm_kwargs = {"dt": DT_MINUTE, "duration_days": 14.05}
+    legacy_prices = generate_gbm_regimes(
+        **GBM_SCENARIOS["range_bound"], **legacy_gbm_kwargs, seed=123
+    )["close_eur"].to_numpy()
+    legacy_env_config = {
+        "dt": DT_MINUTE,
+        "decision_interval_steps": 15,
+        "log_ret_window": 10,
+        "zscore_window": 60,
+        "include_sunk_cost_features": False,
+        "transaction_fee_percent": 0.005,
+        "initial_balance": 1000.0,
+        "feature_names": [],
+        "obs_dim": 40,
+        "scenarios": ["range_bound"],
+        "gbm_kwargs": legacy_gbm_kwargs,
+    }
+    legacy_env = build_inference_env(legacy_prices, legacy_env_config)
+    legacy_obs, _ = legacy_env.reset()
+    assert legacy_obs.shape == (40,)
+    assert legacy_env.feature_set == "v1"
+
 
 def test_learn_artifact_logging_and_evaluation_run_id(tmp_path: Path) -> None:
     """Verify learn.py logs model, progress.csv, and 3 charts; evaluation loads --run-id."""

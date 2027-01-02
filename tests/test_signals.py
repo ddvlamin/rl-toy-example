@@ -865,3 +865,40 @@ def test_invalid_dt_raises_value_error(bad_dt: object) -> None:
     prices = np.linspace(100.0, 120.0, 80)
     with pytest.raises(ValueError, match="dt"):
         compute_stationary_price_features(prices, dt=bad_dt)  # type: ignore[arg-type]
+
+
+def test_minute_multiscale_v1_feature_set_backward_compatibility() -> None:
+    """Verify feature_set='v1' reproduces the legacy 39-feature 14d-warmup schema."""
+    df = _sample_minute_price_df(days=16, seed=17)
+    prices = df["close"].to_numpy(dtype=np.float64)
+    mat_v1, names_v1, start_v1 = compute_stationary_price_features(
+        prices, dt=DT_MINUTE, feature_set="v1"
+    )
+    assert len(names_v1) == 39
+    assert start_v1 == 14 * MINUTES_PER_DAY
+    assert "norm_log_ret_2w" in names_v1
+    assert "norm_log_ret_50d" not in names_v1
+    assert "norm_log_ret_200d" not in names_v1
+    assert np.all(np.isfinite(mat_v1[start_v1:]))
+
+    # Shared columns between v1 and v2 match bit-for-bit on post-v2-warmup rows
+    df_long = _sample_minute_price_df(days=201, seed=17)
+    prices_long = df_long["close"].to_numpy(dtype=np.float64)
+    mat_v1_long, names_v1_long, _ = compute_stationary_price_features(
+        prices_long, dt=DT_MINUTE, feature_set="v1"
+    )
+    mat_v2_long, names_v2_long, start_v2 = compute_stationary_price_features(
+        prices_long, dt=DT_MINUTE, feature_set="v2"
+    )
+    assert len(names_v2_long) == 49
+    for idx_v1, col_name in enumerate(names_v1_long):
+        idx_v2 = names_v2_long.index(col_name)
+        np.testing.assert_allclose(
+            mat_v1_long[start_v2:, idx_v1],
+            mat_v2_long[start_v2:, idx_v2],
+            rtol=0.0,
+            atol=1e-12,
+        )
+
+    with pytest.raises(ValueError, match="feature_set"):
+        compute_stationary_price_features(prices[:100], dt=DT_DAILY, feature_set="v99")

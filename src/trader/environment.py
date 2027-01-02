@@ -29,7 +29,7 @@ from trader.rewards import (
     reward_step_excess_return,
     reward_vs_baseline_ratio,
 )
-from trader.signals import compute_stationary_price_features
+from trader.signals import DEFAULT_FEATURE_SET, compute_stationary_price_features
 
 logger = logging.getLogger(__name__)
 
@@ -144,6 +144,7 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
             include_sunk_cost_features=config.include_sunk_cost_features,
             dt=config.resolved_dt,
             decision_interval_steps=config.decision_interval_steps,
+            feature_set=config.feature_set,
         )
 
     def __init__(
@@ -166,6 +167,7 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
         include_sunk_cost_features: bool = False,
         dt: float | None = None,
         decision_interval_steps: int = 1,
+        feature_set: str = DEFAULT_FEATURE_SET,
     ) -> None:
         """Initialize the trading environment and precompute price signal features.
 
@@ -281,6 +283,7 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
             )
         self.decision_interval_steps: int = int(decision_interval_steps)
         self.dt: float = float(raw_dt)
+        self.feature_set: str = str(feature_set)
         self.reward_fn: RewardFn = reward_fn
         self.success_fn: SuccessFn = success_fn
 
@@ -338,6 +341,7 @@ class CryptoTraderEnv(gym.Env[np.ndarray, int]):
                 log_ret_window=self.log_ret_window,
                 zscore_window=self.zscore_window,
                 dt=self.dt,
+                feature_set=self.feature_set,
             )
         )
         prices_arr = np.asarray(crypto_prices, dtype=np.float64)

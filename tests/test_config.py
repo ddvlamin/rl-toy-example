@@ -89,10 +89,23 @@ def test_env_config_loads_legacy_mlflow_json_dict() -> None:
     cfg = EnvConfig.model_validate(legacy_payload)
     assert cfg.decision_interval_steps == 240
     assert cfg.resolved_dt == pytest.approx(DT_MINUTE)
+    assert cfg.feature_set == "v1"
     assert cfg.scenarios == ("range_bound",)
     assert cfg.feature_names == ("norm_log_ret_1m", "position")
     assert cfg.obs_dim == 2
     assert cfg.to_json_dict()["scenarios"] == ["range_bound"]
+
+    # Legacy 40-dim config with empty feature_names also auto-infers v1
+    legacy_by_dim = EnvConfig.model_validate(
+        {"dt": DT_MINUTE, "obs_dim": 40, "feature_names": []}
+    )
+    assert legacy_by_dim.feature_set == "v1"
+
+    # New 50-dim or fresh sub-daily config defaults to v2
+    v2_cfg = EnvConfig.model_validate({"dt": DT_MINUTE, "obs_dim": 50})
+    assert v2_cfg.feature_set == "v2"
+    fresh_cfg = EnvConfig(dt=DT_MINUTE)
+    assert fresh_cfg.feature_set == "v2"
 
 
 def test_training_config_yaml_and_json_roundtrip(tmp_path: Path) -> None:

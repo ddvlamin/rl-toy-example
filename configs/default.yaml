@@ -18,6 +18,7 @@ env:
     - boom_and_bust
     - steady_grind
   dt: 0.0006944444444444445  # 1 / 1440 days (1-minute ticks)
+  feature_set: v2
   gbm_kwargs:
     dt: 0.0006944444444444445
     duration_days: 565  # 200d warmup + 365d tradeable year
