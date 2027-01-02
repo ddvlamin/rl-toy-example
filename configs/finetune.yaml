@@ -2,7 +2,7 @@
 # Usage:
 #   uv run python -m trader.learn --config configs/finetune.yaml --resume-run-id <RUN_ID>
 # Note: env settings are locked to the resumed MLflow run's env_config.json.
-num_episodes_to_train: 1600
+num_episodes_to_train: 8000
 
 ppo:
   initial_lr: 0.000005       # Start at parent's ending LR (or raise gently for warm restart)
