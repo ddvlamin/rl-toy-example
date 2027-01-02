@@ -67,7 +67,7 @@ def test_scenario_validation_callback_with_minute_gbm_kwargs(tmp_path: Path) -> 
     from trader.random_walk import DT_MINUTE
 
     scenarios = ("range_bound",)
-    gbm_kwargs = {"dt": DT_MINUTE, "duration_days": 14.05}
+    gbm_kwargs = {"dt": DT_MINUTE, "duration_days": 200.05}
     env_config = EnvConfig(
         scenarios=scenarios,
         gbm_kwargs=gbm_kwargs,

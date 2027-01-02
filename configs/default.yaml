@@ -20,7 +20,7 @@ env:
   dt: 0.0006944444444444445  # 1 / 1440 days (1-minute ticks)
   gbm_kwargs:
     dt: 0.0006944444444444445
-    duration_days: 365
+    duration_days: 565  # 200d warmup + 365d tradeable year
   reward_fn: reward_step_excess_log_return
   success_fn: success_vs_buy_and_hold
 

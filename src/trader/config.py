@@ -258,7 +258,7 @@ def _default_training_env_config() -> EnvConfig:
     """Return the default 1-minute / 4-hour cadence training environment config."""
     return EnvConfig(
         decision_interval_steps=240,
-        gbm_kwargs={"dt": DT_MINUTE, "duration_days": 365},
+        gbm_kwargs={"dt": DT_MINUTE, "duration_days": 565},
         dt=DT_MINUTE,
     )
 

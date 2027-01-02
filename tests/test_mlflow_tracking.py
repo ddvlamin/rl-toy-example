@@ -192,7 +192,7 @@ def test_pyfunc_bundle_roundtrip_and_unseen_inference(tmp_path: Path) -> None:
 
 def test_build_inference_env_matches_minute_resolution_config() -> None:
     """Verify build_inference_env constructs a minute-resolution env from env_config."""
-    gbm_kwargs = {"dt": DT_MINUTE, "duration_days": 14.05}
+    gbm_kwargs = {"dt": DT_MINUTE, "duration_days": 200.05}
     prices = generate_gbm_regimes(
         **GBM_SCENARIOS["range_bound"], **gbm_kwargs, seed=123
     )["close_eur"].to_numpy()
@@ -205,13 +205,13 @@ def test_build_inference_env_matches_minute_resolution_config() -> None:
         transaction_fee_percent=0.005,
         initial_balance=1000.0,
         feature_names=[],
-        obs_dim=40,
+        obs_dim=50,
         scenarios=("range_bound",),
         gbm_kwargs=gbm_kwargs,
     )
     env = build_inference_env(prices, env_config)
     obs, _ = env.reset()
-    assert obs.shape == (40,)
+    assert obs.shape == (50,)
     assert env.decision_interval_steps == 15
 
 

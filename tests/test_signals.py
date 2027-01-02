@@ -424,7 +424,7 @@ def _sample_minute_price_df(days: int = 20, seed: int = 42) -> pd.DataFrame:
 
 def test_minute_multiscale_schema_warmup_and_finiteness() -> None:
     """Verify minute-resolution multi-scale feature schema, warmup, and finiteness."""
-    df = _sample_minute_price_df(days=20, seed=42)
+    df = _sample_minute_price_df(days=205, seed=42)
     matrix, names, start_step = compute_stationary_price_features(
         df["close"].to_numpy(dtype=np.float64), dt=DT_MINUTE
     )
@@ -438,6 +438,8 @@ def test_minute_multiscale_schema_warmup_and_finiteness() -> None:
         "norm_log_ret_1d",
         "norm_log_ret_1w",
         "norm_log_ret_2w",
+        "norm_log_ret_50d",
+        "norm_log_ret_200d",
         "rsi_1h_centered",
         "rsi_1d_centered",
         "rsi_14d_centered",
@@ -448,9 +450,13 @@ def test_minute_multiscale_schema_warmup_and_finiteness() -> None:
         "dist_ema_1d",
         "dist_ema_1w",
         "dist_ema_2w",
+        "dist_ema_50d",
+        "dist_ema_200d",
         "ema_cross_1h_1d",
         "ema_cross_1d_1w",
         "ema_cross_1w_2w",
+        "ema_cross_2w_50d",
+        "ema_cross_50d_200d",
         "log_vr_15m_1d",
         "log_vr_4h_1w",
         "log_vr_1d_2w",
@@ -458,9 +464,12 @@ def test_minute_multiscale_schema_warmup_and_finiteness() -> None:
         "drift_to_noise_1d",
         "drift_to_noise_1w",
         "drift_to_noise_2w",
+        "drift_to_noise_50d",
+        "drift_to_noise_200d",
         "vol_1h",
         "vol_1d",
         "vol_1w",
+        "vol_50d",
         "exp_vol",
         "autocorr_15m_1d",
         "autocorr_1h_1w",
@@ -469,9 +478,10 @@ def test_minute_multiscale_schema_warmup_and_finiteness() -> None:
         "mean_pullback_4h",
         "mean_pullback_1d",
         "mean_pullback_1w",
+        "mean_pullback_50d",
     ]
     assert names == expected_names
-    assert start_step == 14 * MINUTES_PER_DAY
+    assert start_step == 200 * MINUTES_PER_DAY
     assert matrix.shape == (len(df), len(expected_names))
     assert np.all(np.isfinite(matrix[start_step:]))
 
@@ -494,21 +504,24 @@ def test_minute_multiscale_schema_warmup_and_finiteness() -> None:
 
 
 def test_minute_multiscale_exact_math_and_bounds() -> None:
-    """Verify multi-scale minute feature formulas independently at t=25,000."""
-    df = _sample_minute_price_df(days=20, seed=19)
+    """Verify multi-scale minute feature formulas independently at t=290,000."""
+    df = _sample_minute_price_df(days=205, seed=19)
     prices = df["close"].to_numpy(dtype=np.float64)
     features = build_stationary_features(df, price_col="close", dt=DT_MINUTE)
     log_p = np.log(prices)
 
-    t = 25_000
+    t = 290_000
     row = features.loc[df.index[t]]
     w_1h, w_1d, w_1w, w_2w = 60, 1440, 10080, 20160
+    w_50d, w_200d = 50 * MINUTES_PER_DAY, 200 * MINUTES_PER_DAY
     sqrt_inv_dt = np.sqrt(MINUTES_PER_DAY)
 
     r1_1h = np.diff(log_p[t - w_1h : t + 1])
     r1_1d = np.diff(log_p[t - w_1d : t + 1])
     r1_1w = np.diff(log_p[t - w_1w : t + 1])
     r1_2w = np.diff(log_p[t - w_2w : t + 1])
+    r1_50d = np.diff(log_p[t - w_50d : t + 1])
+    r1_200d = np.diff(log_p[t - w_200d : t + 1])
     r1_all = np.diff(log_p[: t + 1])
 
     std_1w = float(np.std(r1_1w, ddof=1))
@@ -521,6 +534,8 @@ def test_minute_multiscale_exact_math_and_bounds() -> None:
         ("1d", 1440),
         ("1w", 10080),
         ("2w", 20160),
+        ("50d", w_50d),
+        ("200d", w_200d),
     ):
         expected_ret = (log_p[t] - log_p[t - lag]) / (std_1w * np.sqrt(lag) + 1e-8)
         assert row[f"norm_log_ret_{label}"] == pytest.approx(expected_ret, abs=1e-11)
@@ -533,12 +548,21 @@ def test_minute_multiscale_exact_math_and_bounds() -> None:
         np.std(r1_1d, ddof=1) * sqrt_inv_dt, abs=1e-11
     )
     assert row["vol_1w"] == pytest.approx(std_1w * sqrt_inv_dt, abs=1e-11)
+    assert row["vol_50d"] == pytest.approx(
+        np.std(r1_50d, ddof=1) * sqrt_inv_dt, abs=1e-11
+    )
     assert row["exp_vol"] == pytest.approx(
         np.std(r1_all, ddof=1) * sqrt_inv_dt, abs=1e-11
     )
 
     # Dailyized drift-to-noise
-    for label, r_win in (("1d", r1_1d), ("1w", r1_1w), ("2w", r1_2w)):
+    for label, r_win in (
+        ("1d", r1_1d),
+        ("1w", r1_1w),
+        ("2w", r1_2w),
+        ("50d", r1_50d),
+        ("200d", r1_200d),
+    ):
         expected_dtn = float(
             np.clip(
                 (np.mean(r_win) * MINUTES_PER_DAY)
@@ -589,8 +613,8 @@ def test_minute_multiscale_exact_math_and_bounds() -> None:
     expected_exp_ac = float(np.corrcoef(r_1d_all[:-w_1d], r_1d_all[w_1d:])[0, 1])
     assert row["exp_autocorr_1d"] == pytest.approx(expected_exp_ac, abs=1e-6)
 
-    # Mean pullback checks on 4h (240), 1d (1440), and 1w (10080) windows
-    for label, pb_win in (("4h", 240), ("1d", w_1d), ("1w", w_1w)):
+    # Mean pullback checks on 4h (240), 1d (1440), 1w (10080), and 50d windows
+    for label, pb_win in (("4h", 240), ("1d", w_1d), ("1w", w_1w), ("50d", w_50d)):
         pb_slice = pd.Series(prices[t - 2 * pb_win + 2 : t + 1], dtype=np.float64)
         peaks = pb_slice.rolling(pb_win).max().to_numpy()[pb_win - 1 :]
         p_tail = prices[t - pb_win + 1 : t + 1]
@@ -634,6 +658,12 @@ def test_minute_multiscale_exact_math_and_bounds() -> None:
     ema_2w = float(
         p_series.ewm(span=w_2w, min_periods=w_2w, adjust=False).mean().iloc[t]
     )
+    ema_50d = float(
+        p_series.ewm(span=w_50d, min_periods=w_50d, adjust=False).mean().iloc[t]
+    )
+    ema_200d = float(
+        p_series.ewm(span=w_200d, min_periods=w_200d, adjust=False).mean().iloc[t]
+    )
     assert row["dist_ema_1h"] == pytest.approx(
         (prices[t] - ema_1h) / (ema_1h + 1e-8), abs=1e-11
     )
@@ -646,6 +676,12 @@ def test_minute_multiscale_exact_math_and_bounds() -> None:
     assert row["dist_ema_2w"] == pytest.approx(
         (prices[t] - ema_2w) / (ema_2w + 1e-8), abs=1e-11
     )
+    assert row["dist_ema_50d"] == pytest.approx(
+        (prices[t] - ema_50d) / (ema_50d + 1e-8), abs=1e-11
+    )
+    assert row["dist_ema_200d"] == pytest.approx(
+        (prices[t] - ema_200d) / (ema_200d + 1e-8), abs=1e-11
+    )
     assert row["ema_cross_1h_1d"] == pytest.approx(
         (ema_1h - ema_1d) / (ema_1d + 1e-8), abs=1e-11
     )
@@ -654,6 +690,12 @@ def test_minute_multiscale_exact_math_and_bounds() -> None:
     )
     assert row["ema_cross_1w_2w"] == pytest.approx(
         (ema_1w - ema_2w) / (ema_2w + 1e-8), abs=1e-11
+    )
+    assert row["ema_cross_2w_50d"] == pytest.approx(
+        (ema_2w - ema_50d) / (ema_50d + 1e-8), abs=1e-11
+    )
+    assert row["ema_cross_50d_200d"] == pytest.approx(
+        (ema_50d - ema_200d) / (ema_200d + 1e-8), abs=1e-11
     )
 
     # Check bounds across entire post-warmup DataFrame
@@ -667,20 +709,27 @@ def test_minute_multiscale_exact_math_and_bounds() -> None:
         "drift_to_noise_1d",
         "drift_to_noise_1w",
         "drift_to_noise_2w",
+        "drift_to_noise_50d",
+        "drift_to_noise_200d",
         "autocorr_15m_1d",
         "autocorr_1h_1w",
         "autocorr_1d_2w",
         "exp_autocorr_1d",
     ):
         assert np.all(features[col] >= -1.0) and np.all(features[col] <= 1.0)
-    for col in ("mean_pullback_4h", "mean_pullback_1d", "mean_pullback_1w"):
+    for col in (
+        "mean_pullback_4h",
+        "mean_pullback_1d",
+        "mean_pullback_1w",
+        "mean_pullback_50d",
+    ):
         assert np.all(features[col] >= 0.0) and np.all(features[col] < 1.0)
 
 
 def test_minute_multiscale_causality_stationarity_and_flat_stability() -> None:
     """Verify zero lookahead leakage, scale invariance, and constant-price safety."""
-    df_orig = _sample_minute_price_df(days=18, seed=55)
-    cutoff = 16 * MINUTES_PER_DAY
+    df_orig = _sample_minute_price_df(days=204, seed=55)
+    cutoff = 202 * MINUTES_PER_DAY
     df_truncated = df_orig.iloc[:cutoff].copy()
     df_mutated = df_orig.copy()
     df_mutated.iloc[cutoff:, 0] *= 1000.0
@@ -703,10 +752,10 @@ def test_minute_multiscale_causality_stationarity_and_flat_stability() -> None:
     )
 
     # Flat constant price series produces strictly finite outputs and zero metrics
-    flat_n = 16 * MINUTES_PER_DAY
+    flat_n = 202 * MINUTES_PER_DAY
     flat_df = pd.DataFrame({"close": np.full(flat_n, 123.45, dtype=np.float64)})
     flat_feat = build_stationary_features(flat_df, dt=DT_MINUTE)
-    assert len(flat_feat) == flat_n - 14 * MINUTES_PER_DAY
+    assert len(flat_feat) == flat_n - 200 * MINUTES_PER_DAY
     assert np.all(np.isfinite(flat_feat.to_numpy()))
     zero_cols = [
         col for col in flat_feat.columns if not col.startswith(("rsi_", "bb_pct_b_"))
@@ -720,13 +769,13 @@ def test_minute_multiscale_causality_stationarity_and_flat_stability() -> None:
 
 def test_minute_multiscale_rolling_numerical_stability_after_spike() -> None:
     """Verify rolling stats recover cleanly after a 1000x spike exits the window."""
-    df = _sample_minute_price_df(days=40, seed=101)
+    df = _sample_minute_price_df(days=410, seed=101)
     prices = df["close"].to_numpy(dtype=np.float64).copy()
-    spike_idx = 18 * MINUTES_PER_DAY
+    spike_idx = 205 * MINUTES_PER_DAY
     prices[spike_idx:] *= 1000.0
 
-    # After 14 full days plus 2 days margin, rolling 2w features see only post-spike data
-    check_idx = 35 * MINUTES_PER_DAY
+    # After 200 full days plus 2 days margin, all rolling windows see only post-spike data
+    check_idx = 407 * MINUTES_PER_DAY
     full_mat, names, _ = compute_stationary_price_features(prices, dt=DT_MINUTE)
     clean_start = spike_idx + 1
     clean_mat, _, _ = compute_stationary_price_features(
@@ -785,12 +834,12 @@ def test_minute_multiscale_short_slice() -> None:
     empty_feat = build_stationary_features(short_df, dt=DT_MINUTE)
     assert empty_feat.empty
 
-    valid_df = _sample_minute_price_df(days=15, seed=8)
+    valid_df = _sample_minute_price_df(days=201, seed=8)
     mat, names, start_step = compute_stationary_price_features(
         valid_df["close"].to_numpy(dtype=np.float64), dt=DT_MINUTE
     )
-    assert len(names) == 39
-    assert start_step == 14 * MINUTES_PER_DAY
+    assert len(names) == 49
+    assert start_step == 200 * MINUTES_PER_DAY
     assert np.all(np.isfinite(mat[start_step:]))
 
 
